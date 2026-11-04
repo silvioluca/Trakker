@@ -207,6 +207,12 @@ export function Toolbar({ onFileSelected, stage }: Props) {
                 hint="Quanto lontano cercare l'oggetto quando lo perde. Alzala per oggetti veloci."
                 onChange={(searchMargin) => set({ searchMargin })}
               />
+              <Toggle
+                label="Sottrai lo sfondo"
+                hint="Con la videocamera ferma individua l'oggetto come ciò che si muove: molto più affidabile per palline veloci. Disattivarla se la videocamera si muove."
+                checked={state.useBackground}
+                onChange={(useBackground) => set({ useBackground })}
+              />
             </fieldset>
 
             <fieldset className="advanced__section" disabled={state.autoRunning}>

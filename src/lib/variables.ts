@@ -32,9 +32,9 @@ export const VARIABLES: { key: VarKey; label: string }[] = [
   { key: 'ay', label: 'ay (m/s²)' },
   { key: 'accel', label: '|a| (m/s²)' },
   { key: 'alpha', label: 'α (rad/s²)' },
-  { key: 'ke', label: 'ec (j)' },
-  { key: 'pe', label: 'ep (j)' },
-  { key: 'etotal', label: 'etot (j)' },
+  { key: 'ke', label: 'ec (J)' },
+  { key: 'pe', label: 'ep (J)' },
+  { key: 'etotal', label: 'etot (J)' },
 ]
 
 export function varLabel(key: VarKey): string {

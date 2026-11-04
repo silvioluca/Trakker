@@ -77,13 +77,37 @@ export function detectFps(video: HTMLVideoElement): Promise<number> {
   })
 }
 
-/** Avanza (o arretra) il video di esattamente un frame, attendendo il render effettivo. */
-export function stepOneFrame(video: HTMLVideoElement, fps: number, direction: 1 | -1): Promise<void> {
-  const dt = 1 / fps
-  const target = Math.min(Math.max(video.currentTime + direction * dt, 0), video.duration || Infinity)
-  return seekAndWait(video, target)
+/*
+ * Convenzione dei fotogrammi: il fotogramma i è mostrato nell'intervallo [i/fps, (i+1)/fps).
+ * Per mostrarlo si va al CENTRO dell'intervallo, (i + ½)/fps: andando esattamente al bordo i/fps,
+ * Chrome mostra spesso il fotogramma precedente (errore di arrotondamento sui timestamp), e
+ * capitando in modo irregolare produceva fotogrammi ripetuti e posizioni attribuite al
+ * fotogramma sbagliato. Il tempo "ufficiale" di un fotogramma resta i/fps.
+ */
+
+/** Indice del fotogramma mostrato all'istante t. */
+export function frameIndexFromTime(t: number, fps: number): number {
+  return Math.max(0, Math.floor(t * fps + 1e-6))
 }
 
-export function frameIndexFromTime(t: number, fps: number): number {
-  return Math.round(t * fps)
+/** Tempo ufficiale (inizio) del fotogramma i: quello che finisce nei dati. */
+export function frameTime(frame: number, fps: number): number {
+  return frame / fps
+}
+
+/** Istante a cui fare seek per mostrare con certezza il fotogramma i. */
+export function frameSeekTime(frame: number, fps: number, duration: number): number {
+  const last = Math.max(0, Math.floor(duration * fps - 1e-6))
+  return (Math.min(Math.max(frame, 0), last) + 0.5) / fps
+}
+
+/** Va al fotogramma che contiene l'istante t (al suo centro). */
+export function seekToFrameAt(video: HTMLVideoElement, t: number, fps: number): Promise<void> {
+  return seekAndWait(video, frameSeekTime(frameIndexFromTime(t, fps), fps, video.duration || Infinity))
+}
+
+/** Avanza (o arretra) il video di esattamente un frame, attendendo il render effettivo. */
+export function stepOneFrame(video: HTMLVideoElement, fps: number, direction: 1 | -1): Promise<void> {
+  const current = frameIndexFromTime(video.currentTime, fps)
+  return seekAndWait(video, frameSeekTime(current + direction, fps, video.duration || Infinity))
 }

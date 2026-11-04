@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { type ChartData, type ChartOptions } from 'chart.js'
 import { Line } from 'react-chartjs-2'
@@ -6,6 +6,7 @@ import { ChartJS, zoomOptions } from '../lib/chartSetup'
 import { useTracker } from '../state/TrackerContext'
 import { VARIABLES, toSeries, type VarKey } from '../lib/variables'
 import { computeFit, FIT_TYPES, type FitType } from '../lib/fitting'
+import { setMainGraphSnapshot } from '../lib/reportStore'
 
 function chartOptions(xLog: boolean, yLog: boolean, showLegend: boolean): ChartOptions<'line'> {
   return {
@@ -69,6 +70,30 @@ export function MainGraph() {
     [seriesByObject, rangeMin, rangeMax],
   )
   const fit = showAnalysis && fitPoints.length >= 2 ? computeFit(fitType, fitPoints) : null
+
+  // la relazione .docx riproduce questo grafico (assi, scala log e fit attivo)
+  useEffect(() => {
+    const steps = 80
+    setMainGraphSnapshot({
+      xVar,
+      yVar,
+      xLog,
+      yLog,
+      fit: fit
+        ? {
+            label: fit.label,
+            equation: fit.equation,
+            r2: fit.r2,
+            rangeMin,
+            rangeMax,
+            curve: Array.from({ length: steps + 1 }, (_, i) => {
+              const x = rangeMin + ((rangeMax - rangeMin) * i) / steps
+              return { x, y: fit.predict(x) }
+            }),
+          }
+        : null,
+    })
+  })
 
   function download() {
     const chart = chartRef.current

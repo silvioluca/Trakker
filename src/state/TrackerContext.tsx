@@ -83,6 +83,7 @@ interface State {
   denoise: boolean
   trackerPreview: boolean // mostra l'immagine elaborata che usa il tracker
   playbackRate: number // velocità di riproduzione (rallentatore)
+  useBackground: boolean // sottrazione dello sfondo nel tracking (videocamera ferma)
   nextObjectIndex: number
 }
 
@@ -103,6 +104,7 @@ const ADVANCED_KEYS = [
   'denoise',
   'trackerPreview',
   'playbackRate',
+  'useBackground',
 ] as const
 
 export type DisplaySettings = Pick<State, (typeof ADVANCED_KEYS)[number]>
@@ -171,6 +173,7 @@ const initialState: State = {
   denoise: false,
   trackerPreview: false,
   playbackRate: 1,
+  useBackground: false,
   nextObjectIndex: 0,
 }
 
@@ -401,6 +404,8 @@ export function TrackerProvider({ children }: { children: ReactNode }) {
   }, [state.objects, state.calibration.scale, state.axes.origin, state.axes.angleRef])
   const relativeSeries = useMemo(() => computeRelativeSeries(objectSeries), [objectSeries])
   const value = useMemo(() => ({ state, dispatch, objectSeries, relativeSeries }), [state, objectSeries, relativeSeries])
+  // solo in sviluppo: espone lo stato ai test automatici (misura dell'errore del tracker)
+  if (import.meta.env.DEV) (window as unknown as { __trakkerState?: unknown }).__trakkerState = state
   return <TrackerCtx.Provider value={value}>{children}</TrackerCtx.Provider>
 }
 

@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { useTracker } from '../state/TrackerContext'
+import { ReportDialog } from './ReportDialog'
 import { downloadCsv } from '../lib/csvExport'
 import type { ObjectSeries } from '../types'
 
@@ -11,15 +13,27 @@ export function DataTable() {
   const shown: ObjectSeries[] = state.viewObjectId === 'all' ? objectSeries : objectSeries.filter((o) => o.id === state.viewObjectId)
   const showObjectColumn = shown.length > 1
   const totalRows = shown.reduce((n, o) => n + o.rows.length, 0)
+  const [reportOpen, setReportOpen] = useState(false)
 
   return (
     <div className="data-table-panel">
       <div className="data-table__header">
         <span className="main-graph__title">Dati</span>
-        <button className="graphs__download" onClick={() => downloadCsv(shown)} disabled={totalRows === 0} title="Scarica i dati come CSV">
-          CSV
-        </button>
+        <div className="data-table__actions">
+          <button
+            className="graphs__download graphs__download--active"
+            onClick={() => setReportOpen(true)}
+            disabled={totalRows < 2}
+            title="Crea una relazione Word con i grafici e i dati scelti"
+          >
+            Relazione .docx
+          </button>
+          <button className="graphs__download" onClick={() => downloadCsv(shown)} disabled={totalRows === 0} title="Scarica i dati come CSV">
+            CSV
+          </button>
+        </div>
       </div>
+      {reportOpen && <ReportDialog onClose={() => setReportOpen(false)} />}
       {totalRows === 0 ? (
         <p className="data-table__empty">Nessun dato ancora. Calibra e traccia un oggetto per vedere i dati qui.</p>
       ) : (
