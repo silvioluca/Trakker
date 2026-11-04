@@ -31,7 +31,7 @@ function Workspace() {
       <header className="app__header">
         <div>
           <h1>Trakker</h1>
-          <p>Analisi video: traccia un oggetto, ottieni traiettoria e grandezz cinematiche.</p>
+          <p>Analisi video: traccia un oggetto, ottieni traiettoria e grandezze cinematiche.</p>
         </div>
         <button className="btn btn--icon theme-toggle" onClick={toggleTheme} title="Cambia tema">
           {theme === 'light' ? <IconMoon /> : <IconSun />}
