@@ -1,14 +1,16 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type PointerEvent } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent } from 'react'
 import { useTracker } from '../state/TrackerContext'
 import { loadOpenCv, type CV } from '../lib/opencvLoader'
 import { detectFps, frameIndexFromTime, seekAndWait, stepOneFrame } from '../lib/frameStepper'
 import { disposeTrackState, initTracking, stepTracking, type TrackState } from '../lib/tracking'
+import { frameFilter, toTrackingImage } from '../lib/preprocess'
 import {
   IconFit,
   IconPath,
   IconPause,
   IconPlay,
   IconRotate,
+  IconSkipEnd,
   IconSkipStart,
   IconStepBack,
   IconStepForward,
@@ -37,10 +39,21 @@ interface PointRef {
 }
 
 const MIN_ROI_SIZE = 10
-const HIT_RADIUS = 10 // px nativi entro cui un click "afferra" un punto esistente
-const DRAG_THRESHOLD = 4 // px nativi di movimento prima che un click su un punto diventi un trascinamento
-const TRAIL_LENGTH = 20 // numero di punti precedenti visibili prima di sparire (effetto ghost)
+// Le misure di interazione e dei marker sono in px CSS (cioè come appaiono a schermo), poi
+// convertite in px nativi del video: su un telefono un video 1080p è rimpicciolito di 4-5 volte,
+// e misure fisse in px nativi diventerebbero minuscole e impossibili da afferrare col dito.
+const HIT_RADIUS_CSS = 12 // raggio entro cui un click "afferra" un punto esistente
+const HIT_RADIUS_TOUCH_CSS = 24
+const DRAG_THRESHOLD_CSS = 4 // movimento prima che un click su un punto diventi un trascinamento
 const MIN_ZOOM = 1
+const HALO_COLOR = 'rgba(0,0,0,0.85)' // contorno scuro della modalità halo
+const HALO_EXTRA = 3 // px CSS di contorno in più attorno a linee e croci
+
+interface DrawCtx {
+  ctx: CanvasRenderingContext2D
+  k: number // px nativi per px CSS
+  halo: boolean
+}
 const MAX_ZOOM = 4
 
 function getNativePoint(e: { clientX: number; clientY: number }, canvas: HTMLCanvasElement): Point {
@@ -67,15 +80,47 @@ function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v))
 }
 
+function isCoarsePointer(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+}
+
+/** Quanti px nativi del canvas corrispondono a 1 px CSS a schermo (zoom e rimpicciolimento inclusi). */
+function nativePerCssPx(canvas: HTMLCanvasElement): number {
+  const rect = canvas.getBoundingClientRect()
+  return rect.width > 0 && canvas.width > 0 ? canvas.width / rect.width : 1
+}
+
+/** Alcuni video registrati da telefono (in particolare webm) non dichiarano la durata nei
+ * metadati: duration vale Infinity finché non si chiede un seek oltre la fine. */
+async function ensureFiniteDuration(video: HTMLVideoElement): Promise<void> {
+  if (Number.isFinite(video.duration) && video.duration > 0) return
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      video.removeEventListener('durationchange', onDurationChange)
+      clearTimeout(timer)
+      resolve()
+    }
+    const onDurationChange = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) done()
+    }
+    const timer = setTimeout(done, 3000)
+    video.addEventListener('durationchange', onDurationChange)
+    video.currentTime = 1e101
+  })
+  await seekAndWait(video, 0)
+}
+
 function applyCanvasSize(canvas: HTMLCanvasElement, video: HTMLVideoElement, rotation: Rotation) {
   const swapped = rotation === 90 || rotation === 270
   canvas.width = swapped ? video.videoHeight : video.videoWidth
   canvas.height = swapped ? video.videoWidth : video.videoHeight
 }
 
-function paintFrame(ctx: CanvasRenderingContext2D, video: HTMLVideoElement, canvas: HTMLCanvasElement, rotation: Rotation) {
+function paintFrame(ctx: CanvasRenderingContext2D, video: HTMLVideoElement, canvas: HTMLCanvasElement, rotation: Rotation, filter = 'none') {
   ctx.save()
   ctx.clearRect(0, 0, canvas.width, canvas.height)
+  // luminosità/contrasto/saturazione (ignorato dai browser che non supportano ctx.filter)
+  ctx.filter = filter
   ctx.translate(canvas.width / 2, canvas.height / 2)
   ctx.rotate((rotation * Math.PI) / 180)
   ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight)
@@ -102,9 +147,9 @@ function fmtTime(t: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
 }
 
-function findNearbyPoint(point: Point, objects: TrackedObject[]): PointRef | null {
+function findNearbyPoint(point: Point, objects: TrackedObject[], radius: number): PointRef | null {
   let best: PointRef | null = null
-  let bestDist = HIT_RADIUS
+  let bestDist = radius
   for (const obj of objects) {
     for (const f of obj.trajectory) {
       const d = distance(point, { x: f.xPx, y: f.yPx })
@@ -139,12 +184,23 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const [cvReady, setCvReady] = useState(false)
   const [draftRect, setDraftRect] = useState<Rect | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [selectedPoint, setSelectedPoint] = useState<PointRef | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
   const [hoverPoint, setHoverPoint] = useState<Point | null>(null)
   const [rotation, setRotation] = useState<Rotation>(0)
   const [zoom, setZoom] = useState(1)
   const [showPath, setShowPath] = useState(false)
+  const [lengthEditor, setLengthEditor] = useState<{ left: number; top: number; value: string } | null>(null)
+  const lengthInputRef = useRef<HTMLInputElement>(null)
+  const calibLabelRectRef = useRef<Rect | null>(null)
+  const zoomRef = useRef(zoom)
+  zoomRef.current = zoom
+  // Intervallo di lavoro del player [start, end] in secondi (null = tutto il video): play, frame
+  // successivo/precedente, salti e tracking automatico restano dentro questi due estremi.
+  const [range, setRange] = useState<{ start: number; end: number } | null>(null)
+  const rangeRef = useRef(range)
+  rangeRef.current = range
 
   const stateRef = useRef(state)
   stateRef.current = state
@@ -177,6 +233,14 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     let rafId: number | null = null
 
     function loop() {
+      const v = videoRef.current
+      const r = rangeRef.current
+      if (v && r && v.currentTime >= r.end) {
+        // fine dell'intervallo: ferma e blocca la riproduzione esattamente sull'estremo
+        v.pause()
+        v.currentTime = r.end
+        return
+      }
       redrawRef.current()
       rafId = requestAnimationFrame(loop)
     }
@@ -220,33 +284,68 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const video = videoRef.current
     if (!file || !video) return
 
+    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
     const url = URL.createObjectURL(file)
     objectUrlRef.current = url
-    video.src = url
     setRotation(0)
+    setRange(null)
     setZoom(1)
+    setStatusMsg('Caricamento video...')
+
+    // Sui telefoni (soprattutto con un video appena registrato) loadedmetadata arriva prima che
+    // il primo frame sia decodificato, e a volte con videoWidth ancora a 0: senza questo secondo
+    // passaggio il canvas resterebbe vuoto/di dimensione zero.
+    // Serve solo al primo frame: 'canplay' scatta anche dopo ogni seek, e ridimensionare lì
+    // azzerava lo zoom a ogni cambio di fotogramma. Usa comunque lo zoom corrente.
+    const syncCanvasToVideo = () => {
+      const canvas = canvasRef.current
+      const wrap = wrapRef.current
+      if (!canvas || !wrap || video.videoWidth === 0) return
+      if (canvas.width === 0 || canvas.height === 0) applyCanvasSize(canvas, video, 0)
+      updateCanvasDisplaySize(canvas, wrap, zoomRef.current)
+      redrawRef.current()
+      if (video.readyState >= 2) {
+        video.removeEventListener('loadeddata', syncCanvasToVideo)
+        video.removeEventListener('canplay', syncCanvasToVideo)
+      }
+    }
 
     const onLoadedMetadata = async () => {
       const canvas = canvasRef.current
       const wrap = wrapRef.current
       if (!canvas || !wrap) return
+      await ensureFiniteDuration(video)
       applyCanvasSize(canvas, video, 0)
       updateCanvasDisplaySize(canvas, wrap, 1)
       setStatusMsg('Rilevamento fps...')
       const fps = await detectFps(video)
+      applyCanvasSize(canvas, video, 0)
+      updateCanvasDisplaySize(canvas, wrap, 1)
       dispatch({
         type: 'SET_VIDEO',
         url,
         meta: { fps, duration: video.duration, width: video.videoWidth, height: video.videoHeight },
       })
       setStatusMsg(null)
-      redraw()
+      redrawRef.current()
+    }
+
+    const onError = () => {
+      setStatusMsg('Impossibile leggere il video: formato non supportato dal browser (es. HEVC/H.265). Prova a registrare in H.264 / "più compatibile".')
     }
 
     video.addEventListener('loadedmetadata', onLoadedMetadata)
+    video.addEventListener('loadeddata', syncCanvasToVideo)
+    video.addEventListener('canplay', syncCanvasToVideo)
+    video.addEventListener('error', onError)
+    video.preload = 'auto'
+    video.src = url
+    video.load()
     return () => {
       video.removeEventListener('loadedmetadata', onLoadedMetadata)
-      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
+      video.removeEventListener('loadeddata', syncCanvasToVideo)
+      video.removeEventListener('canplay', syncCanvasToVideo)
+      video.removeEventListener('error', onError)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file])
@@ -261,6 +360,37 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       trackStatesRef.current.delete(objectId)
     }
   }, [state.mode, state.activeObjectId])
+
+  // Campo di modifica della lunghezza dell'asta: lo mette a fuoco dopo che il click che l'ha
+  // aperto è terminato (altrimenti il focus tornerebbe subito al canvas, chiudendolo)
+  const editorOpen = lengthEditor !== null
+  useEffect(() => {
+    if (!editorOpen) return
+    const id = requestAnimationFrame(() => {
+      lengthInputRef.current?.focus()
+      lengthInputRef.current?.select()
+    })
+    return () => cancelAnimationFrame(id)
+  }, [editorOpen])
+
+  function commitLengthEditor() {
+    if (!lengthEditor) return
+    const meters = Number(lengthEditor.value.replace(',', '.'))
+    if (Number.isFinite(meters) && meters > 0) dispatch({ type: 'SET_CALIBRATION_LENGTH', meters })
+    setLengthEditor(null)
+  }
+
+  // Oggetti eliminati: libera il loro stato di tracking, così il tracking automatico non li avanza più
+  useEffect(() => {
+    const ids = new Set(state.objects.map((o) => o.id))
+    for (const [id, ts] of trackStatesRef.current) {
+      if (!ids.has(id)) {
+        disposeTrackState(ts)
+        trackStatesRef.current.delete(id)
+      }
+    }
+    setSelectedPoint((sel) => (sel && !ids.has(sel.objectId) ? null : sel))
+  }, [state.objects])
 
   // Applica la rotazione al canvas e azzera calibrazione/tracking (le coordinate cambiano sistema)
   useEffect(() => {
@@ -303,8 +433,42 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     selectedPoint,
     hoverPoint,
     state.lowConfidenceObjectId,
+    state.haloMode,
+    state.trailLength,
+    state.showFrameNumbers,
+    state.markerScale,
+    state.brightness,
+    state.contrast,
+    state.saturation,
+    state.dimBackground,
+    state.trackChannel,
+    state.equalize,
+    state.denoise,
+    state.trackerPreview,
+    cvReady,
     showPath,
+    range,
   ])
+
+  // Se cambia l'elaborazione dell'immagine, i template salvati non sono più confrontabili con i
+  // nuovi frame: ri-inizializza il tracking di ogni oggetto dalla sua posizione attuale.
+  useEffect(() => {
+    const cv = cvRef.current
+    const video = videoRef.current
+    const canvas = canvasRef.current
+    if (!cv || !video || !canvas || trackStatesRef.current.size === 0) return
+    const gray = captureGray(cv, video, canvas)
+    for (const obj of stateRef.current.objects) {
+      const old = trackStatesRef.current.get(obj.id)
+      if (!old || !obj.roiBox) continue
+      disposeTrackState(old)
+      trackStatesRef.current.set(obj.id, initTracking(cv, gray, obj.roiBox))
+    }
+    if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
+    prevGrayRef.current = gray
+    redraw()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.brightness, state.contrast, state.saturation, state.trackChannel, state.equalize, state.denoise])
 
   function redraw() {
     const video = videoRef.current
@@ -313,61 +477,69 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
     if (!ctx) return
 
-    paintFrame(ctx, video, canvas, rotation)
+    const st = stateRef.current
+    const { calibration, axes, objects, activeObjectId, lowConfidenceObjectId, videoMeta, currentTime, haloMode, trailLength, showFrameNumbers, markerScale } = st
+    paintFrame(ctx, video, canvas, rotation, frameFilter(st.brightness, st.contrast, st.saturation))
 
-    const { calibration, axes, objects, activeObjectId, lowConfidenceObjectId, videoMeta, currentTime } = stateRef.current
+    // anteprima di ciò che "vede" il tracker (canale scelto, equalizzazione, filtro rumore)
+    const cv = cvRef.current
+    if (st.trackerPreview && cv) {
+      const src = cv.imread(canvas)
+      const img = toTrackingImage(cv, src, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
+      cv.imshow(canvas, img)
+      src.delete()
+      img.delete()
+    }
+
+    // oscura lo sfondo lasciando in luce i riquadri degli oggetti
+    const boxes = objects.map((o) => (o.id === activeObjectId ? (draftRect ?? o.roiBox) : o.roiBox)).filter((b): b is Rect => b !== null)
+    if (st.dimBackground > 0 && boxes.length > 0) {
+      ctx.save()
+      ctx.fillStyle = `rgba(0,0,0,${st.dimBackground})`
+      ctx.beginPath()
+      ctx.rect(0, 0, canvas.width, canvas.height)
+      for (const b of boxes) ctx.rect(b.x, b.y, b.width, b.height)
+      ctx.fill('evenodd')
+      ctx.restore()
+    }
+
     const currentFrame = Math.round(currentTime * (videoMeta?.fps ?? 30))
+    // k: px nativi per px CSS, così marker e testi hanno sempre la stessa dimensione a schermo;
+    // sui touch screen sono più grandi per essere visibili anche sotto al dito
+    const k = nativePerCssPx(canvas) * (isCoarsePointer() ? 1.4 : 1) * markerScale
+    const d: DrawCtx = { ctx, k, halo: haloMode }
 
     // linea di calibrazione (i due estremi sono trascinabili, segnati con una croce)
+    calibLabelRectRef.current = null
     if (calibration.p1) {
-      drawCross(ctx, calibration.p1, '#ffcc00')
       if (calibration.p2) {
-        ctx.strokeStyle = '#ffcc00'
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        ctx.moveTo(calibration.p1.x, calibration.p1.y)
-        ctx.lineTo(calibration.p2.x, calibration.p2.y)
-        ctx.stroke()
-        drawCross(ctx, calibration.p2, '#ffcc00')
+        drawLine(d, calibration.p1, calibration.p2, '#ffcc00', 2)
+        drawCross(d, calibration.p1, '#ffcc00')
+        drawCross(d, calibration.p2, '#ffcc00')
         if (calibration.realLength) {
           const midX = (calibration.p1.x + calibration.p2.x) / 2
           const midY = (calibration.p1.y + calibration.p2.y) / 2
-          ctx.fillStyle = '#ffcc00'
-          ctx.font = '16px sans-serif'
-          ctx.fillText(`${calibration.realLength} m`, midX + 6, midY - 6)
+          // etichetta cliccabile: apre un campo per cambiare la lunghezza direttamente qui
+          const at = { x: midX + 8 * k, y: midY - 8 * k }
+          const textWidth = drawText(d, `${calibration.realLength} m`, at, '#ffcc00', 15, true)
+          const pad = 6 * k
+          calibLabelRectRef.current = { x: at.x - pad, y: at.y - 15 * k - pad, width: textWidth + pad * 2, height: 15 * k * 1.3 + pad * 2 }
         }
-      } else if (hoverPoint) {
-        ctx.save()
-        ctx.setLineDash([6, 4])
-        ctx.strokeStyle = '#ffcc00'
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        ctx.moveTo(calibration.p1.x, calibration.p1.y)
-        ctx.lineTo(hoverPoint.x, hoverPoint.y)
-        ctx.stroke()
-        ctx.restore()
+      } else {
+        if (hoverPoint) drawLine(d, calibration.p1, hoverPoint, '#ffcc00', 2, true)
+        drawCross(d, calibration.p1, '#ffcc00')
       }
     }
 
     // assi cartesiani personalizzati (origine + punto che fissa la direzione dell'asse x)
     if (axes.origin) {
       if (axes.angleRef) {
-        drawAxesCross(ctx, canvas, axes.origin, axes.angleRef)
-        drawCross(ctx, axes.origin, '#38bdf8')
-        drawCross(ctx, axes.angleRef, '#38bdf8')
-      } else if (hoverPoint) {
-        ctx.save()
-        ctx.setLineDash([6, 4])
-        ctx.strokeStyle = '#38bdf8'
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        ctx.moveTo(axes.origin.x, axes.origin.y)
-        ctx.lineTo(hoverPoint.x, hoverPoint.y)
-        ctx.stroke()
-        ctx.restore()
-        drawCross(ctx, axes.origin, '#38bdf8')
+        drawAxesCross(d, canvas, axes.origin, axes.angleRef)
+        drawCross(d, axes.origin, '#38bdf8')
+        drawCross(d, axes.angleRef, '#38bdf8')
       } else {
-        drawCross(ctx, axes.origin, '#38bdf8')
+        if (hoverPoint) drawLine(d, axes.origin, hoverPoint, '#38bdf8', 2, true)
+        drawCross(d, axes.origin, '#38bdf8')
       }
     }
 
@@ -375,20 +547,36 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       const isLowConfidence = obj.id === lowConfidenceObjectId
       const box = obj.id === activeObjectId ? (draftRect ?? obj.roiBox) : obj.roiBox
       if (box) {
+        const width = isLowConfidence ? 3 : obj.id === activeObjectId ? 2 : 1.5
+        if (haloMode) {
+          ctx.strokeStyle = HALO_COLOR
+          ctx.lineWidth = (width + HALO_EXTRA) * k
+          ctx.strokeRect(box.x, box.y, box.width, box.height)
+        }
         ctx.strokeStyle = isLowConfidence ? '#facc15' : obj.color
-        ctx.lineWidth = isLowConfidence ? 3 : obj.id === activeObjectId ? 2 : 1.5
+        ctx.lineWidth = width * k
         ctx.strokeRect(box.x, box.y, box.width, box.height)
       }
 
       // solo i punti fino al frame attualmente mostrato (scorrendo indietro/avanti si vede
       // la traiettoria "com'era" a quel passo, non tutta quella già tracciata)
-      const visible = obj.trajectory.filter((f) => f.frame <= currentFrame)
+      // ...e solo dentro l'intervallo di lavoro del player
+      const visible = obj.trajectory.filter((f) => f.frame <= currentFrame && f.t >= rangeStart() - halfFrame() && f.t <= rangeEnd() + halfFrame())
 
       if (showPath && visible.length > 1) {
+        const path = () => {
+          ctx.beginPath()
+          visible.forEach((f, i) => (i === 0 ? ctx.moveTo(f.xPx, f.yPx) : ctx.lineTo(f.xPx, f.yPx)))
+        }
+        if (haloMode) {
+          ctx.strokeStyle = HALO_COLOR
+          ctx.lineWidth = (1.5 + HALO_EXTRA) * k
+          path()
+          ctx.stroke()
+        }
         ctx.strokeStyle = obj.color
-        ctx.lineWidth = 1
-        ctx.beginPath()
-        visible.forEach((f, i) => (i === 0 ? ctx.moveTo(f.xPx, f.yPx) : ctx.lineTo(f.xPx, f.yPx)))
+        ctx.lineWidth = 1.5 * k
+        path()
         ctx.stroke()
       }
 
@@ -396,25 +584,30 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       const lastIndex = visible.length - 1
       visible.forEach((f, i) => {
         const distFromEnd = lastIndex - i
-        if (distFromEnd > TRAIL_LENGTH) return
+        if (distFromEnd > trailLength) return
         const isLast = distFromEnd === 0
-        const opacity = isLast ? 1 : Math.max(0.1, 1 - distFromEnd / TRAIL_LENGTH)
+        const opacity = isLast ? 1 : Math.max(0.1, 1 - distFromEnd / Math.max(1, trailLength))
         const isSelected = selectedPoint?.objectId === obj.id && selectedPoint.frame === f.frame
+        const r = (isLast ? 5 : 3) * k
 
-        ctx.fillStyle = withAlpha(obj.color, opacity)
         ctx.beginPath()
-        ctx.arc(f.xPx, f.yPx, isLast ? 5 : 3, 0, Math.PI * 2)
+        ctx.arc(f.xPx, f.yPx, r, 0, Math.PI * 2)
+        ctx.fillStyle = withAlpha(obj.color, opacity)
         ctx.fill()
+        if (haloMode) {
+          ctx.strokeStyle = `rgba(255,255,255,${0.9 * opacity})`
+          ctx.lineWidth = 1.5 * k
+          ctx.stroke()
+        }
 
-        ctx.fillStyle = `rgba(20,20,20,${opacity})`
-        ctx.font = '10px sans-serif'
-        ctx.fillText(String(f.frame), f.xPx + 6, f.yPx - 6)
+        const labelColor = haloMode ? `rgba(255,255,255,${opacity})` : `rgba(20,20,20,${opacity})`
+        if (showFrameNumbers) drawText(d, String(f.frame), { x: f.xPx + 6 * k, y: f.yPx - 6 * k }, labelColor, 10)
 
         if (isSelected) {
           ctx.strokeStyle = '#3366ff'
-          ctx.lineWidth = 2
+          ctx.lineWidth = 2 * k
           ctx.beginPath()
-          ctx.arc(f.xPx, f.yPx, 8, 0, Math.PI * 2)
+          ctx.arc(f.xPx, f.yPx, r + 4 * k, 0, Math.PI * 2)
           ctx.stroke()
         }
       })
@@ -422,83 +615,153 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   }
   redrawRef.current = redraw
 
-  function drawCross(ctx: CanvasRenderingContext2D, p: Point, color: string) {
-    const s = 7
+  /** Croce di un punto trascinabile (estremi calibrazione, assi): bracci lunghi, un anello e il
+   * centro vuoto, così il punto esatto resta visibile anche col dito vicino. */
+  function drawCross(d: DrawCtx, p: Point, color: string) {
+    const { ctx, k, halo } = d
+    const s = 11 * k
+    const gap = 3 * k
+    const shape = () => {
+      ctx.beginPath()
+      ctx.moveTo(p.x - s, p.y)
+      ctx.lineTo(p.x - gap, p.y)
+      ctx.moveTo(p.x + gap, p.y)
+      ctx.lineTo(p.x + s, p.y)
+      ctx.moveTo(p.x, p.y - s)
+      ctx.lineTo(p.x, p.y - gap)
+      ctx.moveTo(p.x, p.y + gap)
+      ctx.lineTo(p.x, p.y + s)
+      ctx.moveTo(p.x + s * 0.7, p.y)
+      ctx.arc(p.x, p.y, s * 0.7, 0, Math.PI * 2)
+    }
+    ctx.save()
+    ctx.lineCap = 'round'
+    if (halo) {
+      ctx.strokeStyle = HALO_COLOR
+      ctx.lineWidth = (2 + HALO_EXTRA) * k
+      shape()
+      ctx.stroke()
+    }
     ctx.strokeStyle = color
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.moveTo(p.x - s, p.y - s)
-    ctx.lineTo(p.x + s, p.y + s)
-    ctx.moveTo(p.x + s, p.y - s)
-    ctx.lineTo(p.x - s, p.y + s)
+    ctx.lineWidth = 2 * k
+    shape()
     ctx.stroke()
+    ctx.restore()
+  }
+
+  function drawLine(d: DrawCtx, a: Point, b: Point, color: string, width: number, dashed = false) {
+    const { ctx, k, halo } = d
+    ctx.save()
+    if (dashed) ctx.setLineDash([6 * k, 4 * k])
+    const shape = () => {
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+    }
+    if (halo) {
+      ctx.strokeStyle = HALO_COLOR
+      ctx.lineWidth = (width + HALO_EXTRA) * k
+      shape()
+      ctx.stroke()
+    }
+    ctx.strokeStyle = color
+    ctx.lineWidth = width * k
+    shape()
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  /** Ritorna la larghezza del testo in px nativi. */
+  function drawText(d: DrawCtx, text: string, at: Point, color: string, sizeCss: number, bold = false): number {
+    const { ctx, k, halo } = d
+    ctx.save()
+    ctx.font = `${bold ? 'bold ' : ''}${sizeCss * k}px sans-serif`
+    if (halo) {
+      ctx.strokeStyle = HALO_COLOR
+      ctx.lineWidth = 3 * k
+      ctx.lineJoin = 'round'
+      ctx.strokeText(text, at.x, at.y)
+    }
+    ctx.fillStyle = color
+    ctx.fillText(text, at.x, at.y)
+    const width = ctx.measureText(text).width
+    ctx.restore()
+    return width
   }
 
   /** Disegna la coppia di assi cartesiani (x e y, perpendicolari) passanti per l'origine,
    * orientati secondo la direzione origine->angleRef scelta dall'utente, estesi per tutto il canvas. */
-  function drawAxesCross(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, origin: Point, angleRef: Point) {
+  function drawAxesCross(d: DrawCtx, canvas: HTMLCanvasElement, origin: Point, angleRef: Point) {
+    const { k } = d
     const vx = angleRef.x - origin.x
     const vy = angleRef.y - origin.y
     const len = Math.hypot(vx, vy) || 1
     const ux = vx / len
     const uy = vy / len
-    const extend = Math.hypot(canvas.width, canvas.height)
-
-    ctx.save()
-    ctx.strokeStyle = '#38bdf8'
-    ctx.lineWidth = 1.5
-    ctx.beginPath()
-    ctx.moveTo(origin.x - ux * extend, origin.y - uy * extend)
-    ctx.lineTo(origin.x + ux * extend, origin.y + uy * extend)
-    ctx.stroke()
-
     const px = -uy
     const py = ux
-    ctx.beginPath()
-    ctx.moveTo(origin.x - px * extend, origin.y - py * extend)
-    ctx.lineTo(origin.x + px * extend, origin.y + py * extend)
-    ctx.stroke()
+    const ext = Math.hypot(canvas.width, canvas.height)
 
-    ctx.fillStyle = '#38bdf8'
-    ctx.font = 'bold 14px sans-serif'
-    ctx.fillText('x', origin.x + ux * 40, origin.y + uy * 40)
-    ctx.fillText('y', origin.x + px * 40, origin.y + py * 40)
-    ctx.restore()
+    drawLine(d, { x: origin.x - ux * ext, y: origin.y - uy * ext }, { x: origin.x + ux * ext, y: origin.y + uy * ext }, '#38bdf8', 1.5)
+    drawLine(d, { x: origin.x - px * ext, y: origin.y - py * ext }, { x: origin.x + px * ext, y: origin.y + py * ext }, '#38bdf8', 1.5)
+    drawText(d, 'x', { x: origin.x + ux * 40 * k, y: origin.y + uy * 40 * k }, '#38bdf8', 14, true)
+    drawText(d, 'y', { x: origin.x + px * 40 * k, y: origin.y + py * 40 * k }, '#38bdf8', 14, true)
   }
 
   function captureGray(cv: CV, video: HTMLVideoElement, canvas: HTMLCanvasElement): unknown {
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-    paintFrame(ctx, video, canvas, rotation)
+    const st = stateRef.current
+    paintFrame(ctx, video, canvas, rotation, frameFilter(st.brightness, st.contrast, st.saturation))
     const src = cv.imread(canvas)
-    const gray = new cv.Mat()
-    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
+    const gray = toTrackingImage(cv, src, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
     src.delete()
     return gray
   }
 
   function handlePointerDown(e: PointerEvent<HTMLCanvasElement>) {
+    setErrorMsg(null)
     const canvas = canvasRef.current
     if (!canvas) return
     const point = getNativePoint(e, canvas)
     const { calibration, axes, placingAxes, mode, objects } = stateRef.current
+    const touchLike = e.pointerType === 'touch' || e.pointerType === 'pen'
+    const hitRadius = (touchLike ? HIT_RADIUS_TOUCH_CSS : HIT_RADIUS_CSS) * nativePerCssPx(canvas)
+    // il trascinamento continua anche se il dito esce per un attimo dal canvas
+    canvas.setPointerCapture?.(e.pointerId)
 
     // gli assi personalizzati si possono trascinare in qualunque momento, se già impostati
-    if (axes.origin && distance(point, axes.origin) <= HIT_RADIUS) {
+    if (axes.origin && distance(point, axes.origin) <= hitRadius) {
       draggingAxesRef.current = 'origin'
       return
     }
-    if (axes.angleRef && distance(point, axes.angleRef) <= HIT_RADIUS) {
+    if (axes.angleRef && distance(point, axes.angleRef) <= hitRadius) {
       draggingAxesRef.current = 'angleRef'
       return
     }
 
     // i punti di calibrazione si possono trascinare in qualunque modalità
-    if (calibration.p1 && distance(point, calibration.p1) <= HIT_RADIUS) {
+    if (calibration.p1 && distance(point, calibration.p1) <= hitRadius) {
       draggingCalibRef.current = 1
       return
     }
-    if (calibration.p2 && distance(point, calibration.p2) <= HIT_RADIUS) {
+    if (calibration.p2 && distance(point, calibration.p2) <= hitRadius) {
       draggingCalibRef.current = 2
+      return
+    }
+
+    const label = calibLabelRectRef.current
+    const wrap = wrapRef.current
+    if (label && wrap && point.x >= label.x && point.x <= label.x + label.width && point.y >= label.y && point.y <= label.y + label.height) {
+      // niente eventi mouse di compatibilità: il mousedown sposterebbe il focus fuori dal campo
+      e.preventDefault()
+      const cssPerNative = 1 / nativePerCssPx(canvas)
+      const canvasRect = canvas.getBoundingClientRect()
+      const wrapRect = wrap.getBoundingClientRect()
+      setLengthEditor({
+        left: canvasRect.left - wrapRect.left + wrap.scrollLeft + label.x * cssPerNative,
+        top: canvasRect.top - wrapRect.top + wrap.scrollTop + label.y * cssPerNative,
+        value: String(calibration.realLength ?? 1),
+      })
       return
     }
 
@@ -524,7 +787,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       // La decisione trascina-punto-esistente vs click-per-piazzare si prende in pointerUp/Move,
       // in base a quanto si è mosso il puntatore: un semplice click deve sempre piazzare/avanzare.
       pointerDownPosRef.current = point
-      pendingHitRef.current = findNearbyPoint(point, objects)
+      pendingHitRef.current = findNearbyPoint(point, objects, hitRadius)
     }
   }
 
@@ -552,7 +815,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       return
     }
     if (pendingHitRef.current && pointerDownPosRef.current) {
-      if (distance(point, pointerDownPosRef.current) > DRAG_THRESHOLD) {
+      if (distance(point, pointerDownPosRef.current) > DRAG_THRESHOLD_CSS * nativePerCssPx(canvas)) {
         draggingPointRef.current = pendingHitRef.current
         setSelectedPoint(pendingHitRef.current)
         pendingHitRef.current = null
@@ -618,7 +881,12 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     setDraftRect(null)
 
     if (rect.width < MIN_ROI_SIZE || rect.height < MIN_ROI_SIZE) return
-    finalizeRoi(rect)
+    try {
+      finalizeRoi(rect)
+    } catch (err) {
+      console.error('Inizializzazione del tracking fallita', err)
+      setErrorMsg('Non sono riuscito ad agganciare l’oggetto. Prova a ridisegnare il riquadro o a cambiare il canale nelle impostazioni avanzate.')
+    }
   }
 
   function finalizeRoi(rect: Rect) {
@@ -679,37 +947,120 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     if (advance) void stepForward()
   }
 
+  function rangeStart(): number {
+    return rangeRef.current?.start ?? 0
+  }
+
+  function rangeEnd(): number {
+    return rangeRef.current?.end ?? stateRef.current.videoMeta?.duration ?? videoRef.current?.duration ?? 0
+  }
+
+  /** Mezzo frame di tolleranza nei confronti con gli estremi (i tempi del video non sono esatti). */
+  function halfFrame(): number {
+    return 0.5 / (stateRef.current.videoMeta?.fps ?? 30)
+  }
+
   async function stepForward() {
     const video = videoRef.current
-    if (!video || !stateRef.current.videoMeta) return
-    await stepOneFrame(video, stateRef.current.videoMeta.fps, 1)
+    const meta = stateRef.current.videoMeta
+    if (!video || !meta) return
+    if (video.currentTime + 1 / meta.fps > rangeEnd() + halfFrame()) return
+    await stepOneFrame(video, meta.fps, 1)
   }
 
   async function stepBackward() {
     const video = videoRef.current
-    if (!video || !stateRef.current.videoMeta) return
-    await stepOneFrame(video, stateRef.current.videoMeta.fps, -1)
+    const meta = stateRef.current.videoMeta
+    if (!video || !meta) return
+    if (video.currentTime - 1 / meta.fps < rangeStart() - halfFrame()) return
+    await stepOneFrame(video, meta.fps, -1)
   }
 
   function playPause() {
     const video = videoRef.current
     if (!video) return
-    if (video.paused) void video.play()
-    else video.pause()
+    if (!video.paused) {
+      video.pause()
+      return
+    }
+    // se si è all'estremo finale (o fuori dall'intervallo), riparte dall'inizio dell'intervallo
+    if (video.currentTime >= rangeEnd() - halfFrame() || video.currentTime < rangeStart() - halfFrame()) {
+      void seekAndWait(video, rangeStart()).then(() => video.play())
+    } else {
+      void video.play()
+    }
   }
 
   async function skipToStart() {
     const video = videoRef.current
     if (!video) return
     video.pause()
-    await seekAndWait(video, 0)
+    await seekAndWait(video, rangeStart())
+  }
+
+  async function skipToEnd() {
+    const video = videoRef.current
+    if (!video) return
+    video.pause()
+    await seekAndWait(video, rangeEnd())
   }
 
   function onSeekInput(e: ChangeEvent<HTMLInputElement>) {
     const video = videoRef.current
     if (!video) return
-    video.currentTime = e.target.valueAsNumber
+    video.currentTime = clamp(e.target.valueAsNumber, rangeStart(), rangeEnd())
   }
+
+  /** Sposta un estremo dell'intervallo, tenendo almeno un frame tra i due; il fotogramma corrente
+   * viene riportato dentro l'intervallo se ne è rimasto fuori. */
+  function setRangeEdge(which: 'start' | 'end', time: number) {
+    const video = videoRef.current
+    const meta = stateRef.current.videoMeta
+    if (!video || !meta) return
+    const dt = 1 / meta.fps
+    const cur = rangeRef.current ?? { start: 0, end: meta.duration }
+    const next =
+      which === 'start'
+        ? { start: clamp(time, 0, cur.end - dt), end: cur.end }
+        : { start: cur.start, end: clamp(time, cur.start + dt, meta.duration) }
+    const isFull = next.start <= halfFrame() && next.end >= meta.duration - halfFrame()
+    setRange(isFull ? null : next)
+    rangeRef.current = isFull ? null : next
+    if (video.currentTime < next.start || video.currentTime > next.end) {
+      video.pause()
+      video.currentTime = which === 'start' ? next.start : next.end
+    }
+  }
+
+  // Scorciatoie da tastiera: spazio play/pausa, frecce frame per frame, Home/Fine agli estremi
+  const shortcutsRef = useRef({ playPause, stepForward, stepBackward, skipToStart, skipToEnd })
+  shortcutsRef.current = { playPause, stepForward, stepBackward, skipToStart, skipToEnd }
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.tagName === 'BUTTON' || t.isContentEditable)) return
+      if (e.ctrlKey || e.metaKey || e.altKey || !stateRef.current.videoMeta || stateRef.current.autoRunning) return
+      const h = shortcutsRef.current
+      const actions: Record<string, () => unknown> = {
+        ' ': h.playPause,
+        ArrowRight: h.stepForward,
+        ArrowLeft: h.stepBackward,
+        Home: h.skipToStart,
+        End: h.skipToEnd,
+      }
+      const action = actions[e.key]
+      if (!action) return
+      e.preventDefault()
+      void action()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  // velocità di riproduzione (rallentatore)
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = state.playbackRate
+  }, [state.playbackRate, state.videoMeta])
 
   function cycleRotation() {
     setRotation((r) => (((r + 90) % 360) as Rotation))
@@ -724,14 +1075,14 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const meta = stateRef.current.videoMeta
     if (!cv || !video || !canvas || !meta) return null
     if (trackStatesRef.current.size === 0) return null
-    if (video.currentTime >= video.duration - 1 / meta.fps) return null
+    if (video.currentTime + 1 / meta.fps > rangeEnd() + halfFrame()) return null
 
     await stepOneFrame(video, meta.fps, 1)
     const currGray = captureGray(cv, video, canvas)
     const results: { objectId: string; confidence: number }[] = []
 
     for (const [objectId, ts] of trackStatesRef.current) {
-      const result = stepTracking(cv, prevGrayRef.current, currGray, ts)
+      const result = stepTracking(cv, prevGrayRef.current, currGray, ts, stateRef.current.searchMargin)
       trackStatesRef.current.set(objectId, result.state)
       dispatch({
         type: 'ADD_OR_UPDATE_FRAME',
@@ -796,10 +1147,15 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const fpsStep = state.videoMeta ? 1 / state.videoMeta.fps : 0.01
   const currentFrameNum = Math.round(state.currentTime * fps)
   const totalFrames = Math.round(duration * fps)
+  const rangeStartVal = range?.start ?? 0
+  const rangeEndVal = range?.end ?? duration
+  const pct = (t: number) => (duration > 0 ? (t / duration) * 100 : 0)
   const activeObject = state.objects.find((o) => o.id === state.activeObjectId)
   const lowConfidenceObject = state.objects.find((o) => o.id === state.lowConfidenceObjectId)
 
-  const helperText = lowConfidenceObject
+  const helperText = errorMsg
+    ? errorMsg
+    : lowConfidenceObject
     ? `Confidenza bassa su "${lowConfidenceObject.label}": clicca sulla posizione corretta per continuare.`
     : state.placingAxes
       ? !state.axes.origin
@@ -821,8 +1177,10 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
 
   return (
     <div className="video-stage">
+      <p className={lowConfidenceObject || errorMsg ? 'video-stage__hint video-stage__hint--warning' : 'video-stage__hint'}>{helperText}</p>
+
       <div className="video-stage__canvas-wrap" ref={wrapRef}>
-        <video ref={videoRef} className="video-stage__video" playsInline muted />
+        <video ref={videoRef} className="video-stage__video" playsInline muted preload="auto" />
         <canvas
           ref={canvasRef}
           className="video-stage__canvas"
@@ -830,42 +1188,112 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
         />
+        {lengthEditor && (
+          <form
+            className="calib-editor"
+            style={{ left: lengthEditor.left, top: lengthEditor.top }}
+            onSubmit={(e) => {
+              e.preventDefault()
+              commitLengthEditor()
+            }}
+          >
+            <input
+              ref={lengthInputRef}
+              type="text"
+              inputMode="decimal"
+              aria-label="Lunghezza dell'asta in metri"
+              value={lengthEditor.value}
+              onChange={(e) => setLengthEditor({ ...lengthEditor, value: e.target.value })}
+              onBlur={commitLengthEditor}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setLengthEditor(null)
+              }}
+            />
+            <span>m</span>
+          </form>
+        )}
         {(statusMsg || (!cvReady && file)) && (
           <div className="video-stage__overlay-msg">{statusMsg ?? 'Caricamento motore di tracking (OpenCV)...'}</div>
         )}
       </div>
 
       <div className="player-bar">
+        {/* intervallo di lavoro: due maniglie su tutta la durata del video */}
+        {/* intervallo di lavoro: due maniglie a triangolo su tutta la durata del video. Gli input
+            range restano (invisibili) per trascinamento, tastiera e accessibilità; i triangoli sono
+            solo il loro disegno, allineato al centro della maniglia nativa. */}
+        <div
+          className={hasVideo && !state.autoRunning ? 'trim' : 'trim trim--disabled'}
+          style={{ '--ps': pct(rangeStartVal) / 100, '--pe': pct(rangeEndVal) / 100 } as CSSProperties}
+        >
+          <div className="trim__track" />
+          <div className="trim__selected" />
+          <div className="trim__marker trim__marker--start" />
+          <div className="trim__marker trim__marker--end" />
+          <input
+            type="range"
+            aria-label="Inizio dell'intervallo"
+            title="Inizio dell'intervallo"
+            min={0}
+            max={duration}
+            step={fpsStep}
+            value={rangeStartVal}
+            onChange={(e) => setRangeEdge('start', e.target.valueAsNumber)}
+            disabled={!hasVideo || state.autoRunning}
+          />
+          <input
+            type="range"
+            aria-label="Fine dell'intervallo"
+            title="Fine dell'intervallo"
+            min={0}
+            max={duration}
+            step={fpsStep}
+            value={rangeEndVal}
+            onChange={(e) => setRangeEdge('end', e.target.valueAsNumber)}
+            disabled={!hasVideo || state.autoRunning}
+          />
+        </div>
         <input
           className="player-bar__seek"
           type="range"
-          min={0}
-          max={duration}
+          min={rangeStartVal}
+          max={rangeEndVal}
           step={fpsStep}
-          value={state.currentTime}
+          value={clamp(state.currentTime, rangeStartVal, rangeEndVal)}
           onChange={onSeekInput}
           disabled={!hasVideo}
+          aria-label="Posizione nel video"
         />
+        <div className="player-bar__info">
+          <span className="player-bar__time">
+            {fmtTime(state.currentTime)} / {fmtTime(duration)}
+          </span>
+          {range && (
+            <button className="player-bar__range" onClick={() => setRange(null)} disabled={state.autoRunning} title="Torna a tutto il video">
+              {fmtTime(range.start)}–{fmtTime(range.end)} ×
+            </button>
+          )}
+          <span className="player-bar__frame">
+            F {currentFrameNum}/{totalFrames}
+          </span>
+        </div>
         <div className="player-bar__row">
           <div className="player-bar__group">
-            <button className="btn btn--icon" onClick={() => void skipToStart()} disabled={!hasVideo} title="Torna al primo frame">
+            <button className="btn btn--icon" onClick={() => void skipToStart()} disabled={!hasVideo} title="Vai all'inizio dell'intervallo (Home)">
               <IconSkipStart />
             </button>
-            <button className="btn btn--icon" onClick={() => void stepBackward()} disabled={!hasVideo} title="Frame precedente">
+            <button className="btn btn--icon" onClick={() => void stepBackward()} disabled={!hasVideo} title="Frame precedente (←)">
               <IconStepBack />
             </button>
-            <button className="btn btn--icon btn--primary" onClick={playPause} disabled={!hasVideo} title={isPlaying ? 'Pausa' : 'Play'}>
+            <button className="btn btn--icon btn--primary" onClick={playPause} disabled={!hasVideo} title={isPlaying ? 'Pausa (spazio)' : 'Play (spazio)'}>
               {isPlaying ? <IconPause /> : <IconPlay />}
             </button>
-            <button className="btn btn--icon" onClick={() => void stepForward()} disabled={!hasVideo} title="Frame successivo">
+            <button className="btn btn--icon" onClick={() => void stepForward()} disabled={!hasVideo} title="Frame successivo (→)">
               <IconStepForward />
             </button>
-            <span className="player-bar__time">
-              {fmtTime(state.currentTime)} / {fmtTime(duration)}
-            </span>
-            <span className="player-bar__frame">
-              F {currentFrameNum}/{totalFrames}
-            </span>
+            <button className="btn btn--icon" onClick={() => void skipToEnd()} disabled={!hasVideo} title="Vai alla fine dell'intervallo (Fine)">
+              <IconSkipEnd />
+            </button>
           </div>
           <div className="player-bar__group">
             <button
@@ -907,8 +1335,6 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
           </div>
         </div>
       </div>
-
-      <p className={lowConfidenceObject ? 'video-stage__hint video-stage__hint--warning' : 'video-stage__hint'}>{helperText}</p>
     </div>
   )
 })

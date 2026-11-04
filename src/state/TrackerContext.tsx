@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useReducer, type Dispatch, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useMemo, useReducer, type Dispatch, type ReactNode } from 'react'
 import type {
   AxesState,
   CalibrationState,
@@ -14,6 +14,7 @@ import type {
 } from '../types'
 import { computeScale } from '../lib/calibration'
 import { buildDataRows } from '../lib/physics'
+import type { TrackChannel } from '../lib/preprocess'
 
 const OBJECT_COLORS = ['#3b82f6', '#22c55e', '#f97316', '#a855f7', '#eab308', '#06b6d4', '#ec4899', '#14b8a6']
 
@@ -67,6 +68,47 @@ interface State {
   autoRunning: boolean
   currentTime: number
   stepDelayMs: number
+  haloMode: boolean
+  trailLength: number // punti precedenti visibili nella scia
+  showFrameNumbers: boolean
+  markerScale: number // moltiplicatore della dimensione di croci e punti
+  searchMargin: number // px extra attorno all'ultima posizione per ri-agganciare un oggetto perso
+  // "Evidenzia oggetto": regolazioni dell'immagine (valgono anche per il tracker) e aiuti visivi
+  brightness: number
+  contrast: number
+  saturation: number
+  dimBackground: number // 0..1, oscura tutto tranne i riquadri degli oggetti
+  trackChannel: TrackChannel
+  equalize: boolean
+  denoise: boolean
+  trackerPreview: boolean // mostra l'immagine elaborata che usa il tracker
+  playbackRate: number // velocità di riproduzione (rallentatore)
+  nextObjectIndex: number
+}
+
+const ADVANCED_KEYS = [
+  'stepDelayMs',
+  'confidenceThreshold',
+  'haloMode',
+  'trailLength',
+  'showFrameNumbers',
+  'markerScale',
+  'searchMargin',
+  'brightness',
+  'contrast',
+  'saturation',
+  'dimBackground',
+  'trackChannel',
+  'equalize',
+  'denoise',
+  'trackerPreview',
+  'playbackRate',
+] as const
+
+export type DisplaySettings = Pick<State, (typeof ADVANCED_KEYS)[number]>
+
+function pickAdvanced(s: State): DisplaySettings {
+  return Object.fromEntries(ADVANCED_KEYS.map((k) => [k, s[k]])) as DisplaySettings
 }
 
 type Action =
@@ -81,6 +123,10 @@ type Action =
   | { type: 'SET_AXES_POINT'; which: 'origin' | 'angleRef'; point: Point }
   | { type: 'ADD_OBJECT' }
   | { type: 'SET_ACTIVE_OBJECT'; id: string }
+  | { type: 'REMOVE_OBJECT'; id: string }
+  | { type: 'SET_HALO_MODE'; value: boolean }
+  | { type: 'SET_SETTINGS'; settings: Partial<DisplaySettings> }
+  | { type: 'RESET_ADVANCED' }
   | { type: 'SET_VIEW_OBJECT'; id: string | 'all' }
   | { type: 'SET_ROI_BOX'; objectId: string; box: Rect | null }
   | { type: 'SET_OBJECT_MASS'; objectId: string; mass: number }
@@ -111,12 +157,34 @@ const initialState: State = {
   autoRunning: false,
   currentTime: 0,
   stepDelayMs: 150,
+  haloMode: false,
+  trailLength: 20,
+  showFrameNumbers: true,
+  markerScale: 1,
+  searchMargin: 40,
+  brightness: 1,
+  contrast: 1,
+  saturation: 1,
+  dimBackground: 0,
+  trackChannel: 'gray',
+  equalize: false,
+  denoise: false,
+  trackerPreview: false,
+  playbackRate: 1,
+  nextObjectIndex: 0,
 }
 
 function reducer(state: State, action: Action): State {
   switch (action.type) {
     case 'SET_VIDEO':
-      return { ...initialState, videoUrl: action.url, videoMeta: action.meta, mode: 'calibrate' }
+      return {
+        ...initialState,
+        videoUrl: action.url,
+        videoMeta: action.meta,
+        mode: 'calibrate',
+        // preferenze dell'utente: sopravvivono al cambio video
+        ...pickAdvanced(state),
+      }
     case 'SET_FPS':
       return state.videoMeta ? { ...state, videoMeta: { ...state.videoMeta, fps: action.fps } } : state
     case 'SET_MODE':
@@ -139,6 +207,7 @@ function reducer(state: State, action: Action): State {
           objects: [firstObject],
           activeObjectId: firstObject.id,
           viewObjectId: firstObject.id,
+          nextObjectIndex: 1,
           mode: 'select-roi',
         }
       }
@@ -159,11 +228,61 @@ function reducer(state: State, action: Action): State {
       return { ...state, axes, placingAxes: bothSet ? false : state.placingAxes }
     }
     case 'ADD_OBJECT': {
-      const obj = createObject(state.objects.length)
-      return { ...state, objects: [...state.objects, obj], activeObjectId: obj.id, viewObjectId: obj.id, mode: 'select-roi' }
+      const obj = createObject(state.nextObjectIndex)
+      return {
+        ...state,
+        objects: [...state.objects, obj],
+        activeObjectId: obj.id,
+        viewObjectId: obj.id,
+        nextObjectIndex: state.nextObjectIndex + 1,
+        mode: 'select-roi',
+      }
     }
-    case 'SET_ACTIVE_OBJECT':
-      return { ...state, activeObjectId: action.id }
+    case 'SET_ACTIVE_OBJECT': {
+      const obj = state.objects.find((o) => o.id === action.id)
+      if (!obj) return state
+      const inTracking = state.mode === 'tracking' || state.mode === 'select-roi'
+      return {
+        ...state,
+        activeObjectId: obj.id,
+        viewObjectId: state.viewObjectId === 'all' ? 'all' : obj.id,
+        mode: inTracking ? (obj.roiBox ? 'tracking' : 'select-roi') : state.mode,
+      }
+    }
+    case 'REMOVE_OBJECT': {
+      const remaining = state.objects.filter((o) => o.id !== action.id)
+      if (remaining.length === state.objects.length) return state
+      const lowConfidenceObjectId = state.lowConfidenceObjectId === action.id ? null : state.lowConfidenceObjectId
+      if (remaining.length === 0) {
+        // senza oggetti non si può tracciare: ne prepara subito uno nuovo da selezionare
+        const obj = createObject(state.nextObjectIndex)
+        return {
+          ...state,
+          objects: [obj],
+          activeObjectId: obj.id,
+          viewObjectId: obj.id,
+          nextObjectIndex: state.nextObjectIndex + 1,
+          lowConfidenceObjectId,
+          mode: 'select-roi',
+        }
+      }
+      const active = state.activeObjectId === action.id ? remaining[remaining.length - 1] : remaining.find((o) => o.id === state.activeObjectId)!
+      const viewObjectId = state.viewObjectId === action.id ? active.id : state.viewObjectId
+      return {
+        ...state,
+        objects: remaining,
+        activeObjectId: active.id,
+        viewObjectId,
+        lowConfidenceObjectId,
+        mode: state.activeObjectId === action.id ? (active.roiBox ? 'tracking' : 'select-roi') : state.mode,
+      }
+    }
+    case 'SET_HALO_MODE':
+      return { ...state, haloMode: action.value }
+    case 'SET_SETTINGS':
+      return { ...state, ...action.settings }
+    case 'RESET_ADVANCED':
+      return { ...state, ...pickAdvanced(initialState) }
     case 'SET_VIEW_OBJECT':
       return { ...state, viewObjectId: action.id }
     case 'SET_ROI_BOX':
@@ -218,6 +337,7 @@ function reducer(state: State, action: Action): State {
         objects: [],
         activeObjectId: null,
         viewObjectId: 'all',
+        nextObjectIndex: 0,
         lowConfidenceObjectId: null,
         autoRunning: false,
         mode: state.videoMeta ? 'calibrate' : 'idle',
@@ -238,8 +358,35 @@ interface ContextValue {
 
 const TrackerCtx = createContext<ContextValue | null>(null)
 
+const SETTINGS_KEY = 'trakker-settings'
+
+/** Le impostazioni avanzate restano tra una visita e l'altra (solo in questo browser). */
+function loadSavedSettings(base: State): State {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null') as Partial<DisplaySettings> | null
+    if (!saved || typeof saved !== 'object') return base
+    const merged = { ...base }
+    for (const k of ADVANCED_KEYS) {
+      // accetta solo valori dello stesso tipo del default, per non caricare dati corrotti
+      if (k in saved && typeof saved[k] === typeof base[k]) (merged as Record<string, unknown>)[k] = saved[k]
+    }
+    return merged
+  } catch {
+    return base
+  }
+}
+
 export function TrackerProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initialState)
+  const [state, dispatch] = useReducer(reducer, initialState, loadSavedSettings)
+  const advanced = pickAdvanced(state)
+  const advancedJson = JSON.stringify(advanced)
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, advancedJson)
+    } catch {
+      // archiviazione non disponibile (navigazione privata): le impostazioni valgono solo per questa sessione
+    }
+  }, [advancedJson])
   const axes = state.axes.origin && state.axes.angleRef ? { origin: state.axes.origin, angleRef: state.axes.angleRef } : null
   const objectSeries = useMemo<ObjectSeries[]>(() => {
     if (!state.calibration.scale) return []

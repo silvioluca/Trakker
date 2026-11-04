@@ -6,13 +6,17 @@ import { useTracker } from '../state/TrackerContext'
 import { varLabel, type VarKey } from '../lib/variables'
 import type { ObjectSeries, RelativePair } from '../types'
 
-const CHARTS: { key: VarKey; title: string }[] = [
+/** Grafici sempre visibili; tutti gli altri stanno nell'accordion "Altri grafici". */
+const PRIMARY_CHARTS: { key: VarKey; title: string }[] = [
+  { key: 'y', title: 'y vs t' },
+  { key: 'vy', title: 'v vs t (vy)' },
+]
+
+const OTHER_CHARTS: { key: VarKey; title: string }[] = [
   { key: 'x', title: 'x' },
-  { key: 'y', title: 'y' },
   { key: 'r', title: 'r' },
   { key: 'theta', title: 'θ' },
   { key: 'vx', title: 'vx' },
-  { key: 'vy', title: 'vy' },
   { key: 'speed', title: '|v|' },
   { key: 'omega', title: 'ω' },
   { key: 'ax', title: 'ax' },
@@ -96,44 +100,51 @@ export function Graphs() {
     datasets: shown.map((o) => line(o.label, o.color, o.rows.map((r) => ({ x: r.x, y: r.y })))),
   }
 
+  const timeChart = ({ key, title }: { key: VarKey; title: string }) => {
+    const data: ChartData<'line'> = {
+      datasets: shown.map((o) => line(o.label, o.color, o.rows.filter((r) => r[key] !== null).map((r) => ({ x: r.t, y: r[key] as number })))),
+    }
+    return <GraphCard key={key} title={title} data={data} options={baseOptions(varLabel(key))} />
+  }
+
   return (
     <>
-      <div className="graphs">
-        {CHARTS.map(({ key, title }) => {
-          const data: ChartData<'line'> = {
-            datasets: shown.map((o) => line(o.label, o.color, o.rows.filter((r) => r[key] !== null).map((r) => ({ x: r.t, y: r[key] as number })))),
-          }
-          return <GraphCard key={key} title={title} data={data} options={baseOptions(varLabel(key))} />
-        })}
-        <GraphCard
-          title="Traiettoria (y vs x)"
-          data={trajectoryData}
-          options={{
-            responsive: true,
-            maintainAspectRatio: false,
-            animation: false,
-            parsing: false,
-            scales: {
-              x: { type: 'linear', title: { display: true, text: 'x (m)' } },
-              y: { type: 'linear', title: { display: true, text: 'y (m)' } },
-            },
-            plugins: { legend: { position: 'top' }, zoom: zoomOptions },
-          }}
-        />
-      </div>
-      {relativeSeries.length > 0 && (
-        <>
-          <h2 className="graphs__section-title">Tra oggetti</h2>
-          <div className="graphs">
-            <GraphCard title="distanza" data={relativeData(relativeSeries, 'distance')} options={baseOptions('distanza (m)')} />
-            <GraphCard
-              title="velocità relativa"
-              data={relativeData(relativeSeries, 'relSpeed')}
-              options={baseOptions('velocità relativa (m/s)')}
-            />
-          </div>
-        </>
-      )}
+      <div className="graphs graphs--primary">{PRIMARY_CHARTS.map(timeChart)}</div>
+
+      <details className="graphs__more">
+        <summary>Altri grafici</summary>
+        <div className="graphs">
+          {OTHER_CHARTS.map(timeChart)}
+          <GraphCard
+            title="Traiettoria (y vs x)"
+            data={trajectoryData}
+            options={{
+              responsive: true,
+              maintainAspectRatio: false,
+              animation: false,
+              parsing: false,
+              scales: {
+                x: { type: 'linear', title: { display: true, text: 'x (m)' } },
+                y: { type: 'linear', title: { display: true, text: 'y (m)' } },
+              },
+              plugins: { legend: { position: 'top' }, zoom: zoomOptions },
+            }}
+          />
+        </div>
+        {relativeSeries.length > 0 && (
+          <>
+            <h2 className="graphs__section-title">Tra oggetti</h2>
+            <div className="graphs">
+              <GraphCard title="distanza" data={relativeData(relativeSeries, 'distance')} options={baseOptions('distanza (m)')} />
+              <GraphCard
+                title="velocità relativa"
+                data={relativeData(relativeSeries, 'relSpeed')}
+                options={baseOptions('velocità relativa (m/s)')}
+              />
+            </div>
+          </>
+        )}
+      </details>
     </>
   )
 }

@@ -44,15 +44,24 @@ export function detectFps(video: HTMLVideoElement): Promise<number> {
     const wasMuted = video.muted
     const wasTime = video.currentTime
     video.muted = true
+    let finished = false
 
     const finish = async (fps: number) => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
       video.pause()
       video.muted = wasMuted
       await seekAndWait(video, wasTime)
       resolve(fps)
     }
 
+    // Alcuni browser mobili non avviano mai la riproduzione (o non consegnano frame) per un
+    // video appena registrato: senza questo limite il caricamento resterebbe bloccato.
+    const timer = setTimeout(() => void finish(DEFAULT_FPS), 3000)
+
     const onFrame: VideoFrameRequestCallback = (_now, metadata) => {
+      if (finished) return
       if (firstMediaTime === null) firstMediaTime = metadata.mediaTime
       count++
       const elapsed = metadata.mediaTime - firstMediaTime
@@ -64,7 +73,7 @@ export function detectFps(video: HTMLVideoElement): Promise<number> {
     }
 
     video.requestVideoFrameCallback(onFrame)
-    video.play().catch(() => resolve(DEFAULT_FPS))
+    video.play().catch(() => void finish(DEFAULT_FPS))
   })
 }
 

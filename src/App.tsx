@@ -42,7 +42,10 @@ function Workspace() {
 
       <main className="app__main">
         <VideoStage ref={stageRef} file={file} />
-        <MainGraph />
+        {/* lo slot prende l'altezza del video; il grafico la riempie senza mai allungarla */}
+        <div className="app__graph-slot">
+          <MainGraph />
+        </div>
       </main>
 
       <section className="app__section">

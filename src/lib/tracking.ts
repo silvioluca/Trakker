@@ -2,7 +2,7 @@ import type { CV } from './opencvLoader'
 import type { Point, Rect } from '../types'
 
 const MIN_SURVIVING_POINTS = 3
-const REACQUIRE_MARGIN = 40 // px extra attorno all'ultima posizione nota per la ricerca template
+const DEFAULT_REACQUIRE_MARGIN = 40 // px extra attorno all'ultima posizione nota per la ricerca template
 const GRID_COLS = 5
 const GRID_ROWS = 5
 
@@ -52,7 +52,7 @@ export interface StepResult {
 
 /** Avanza il tracking di un frame usando optical flow (Lucas-Kanade), con fallback a template
  * matching in un'area allargata attorno all'ultima posizione nota quando l'oggetto viene perso. */
-export function stepTracking(cv: CV, prevGray: CV, currGray: CV, state: TrackState): StepResult {
+export function stepTracking(cv: CV, prevGray: CV, currGray: CV, state: TrackState, searchMargin = DEFAULT_REACQUIRE_MARGIN): StepResult {
   const prevPts = cv.matFromArray(state.points.length, 1, cv.CV_32FC2, state.points.flatMap((p) => [p.x, p.y]))
   const nextPts = new cv.Mat()
   const status = new cv.Mat()
@@ -80,7 +80,7 @@ export function stepTracking(cv: CV, prevGray: CV, currGray: CV, state: TrackSta
   let confidence: number
 
   if (survivors.length < MIN_SURVIVING_POINTS) {
-    const reacq = reacquireByTemplate(cv, currGray, state)
+    const reacq = reacquireByTemplate(cv, currGray, state, searchMargin)
     if (reacq) {
       box = reacq.box
       points = seedGridPoints(box)
@@ -133,13 +133,13 @@ function clamp(v: number, min: number, max: number): number {
   return Math.min(Math.max(v, min), max)
 }
 
-function reacquireByTemplate(cv: CV, currGray: CV, state: TrackState): { box: Rect; score: number } | null {
+function reacquireByTemplate(cv: CV, currGray: CV, state: TrackState, margin: number): { box: Rect; score: number } | null {
   const imgWidth = currGray.cols
   const imgHeight = currGray.rows
-  const searchX = Math.max(0, state.box.x - REACQUIRE_MARGIN)
-  const searchY = Math.max(0, state.box.y - REACQUIRE_MARGIN)
-  const searchW = Math.min(imgWidth - searchX, state.box.width + REACQUIRE_MARGIN * 2)
-  const searchH = Math.min(imgHeight - searchY, state.box.height + REACQUIRE_MARGIN * 2)
+  const searchX = Math.max(0, state.box.x - margin)
+  const searchY = Math.max(0, state.box.y - margin)
+  const searchW = Math.min(imgWidth - searchX, state.box.width + margin * 2)
+  const searchH = Math.min(imgHeight - searchY, state.box.height + margin * 2)
   if (searchW < state.templateSize.width || searchH < state.templateSize.height) return null
 
   const searchRoi = currGray.roi(new cv.Rect(Math.round(searchX), Math.round(searchY), Math.round(searchW), Math.round(searchH)))

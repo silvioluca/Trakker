@@ -4,10 +4,10 @@ import { type ChartData, type ChartOptions } from 'chart.js'
 import { Line } from 'react-chartjs-2'
 import { ChartJS, zoomOptions } from '../lib/chartSetup'
 import { useTracker } from '../state/TrackerContext'
-import { VARIABLES, toSeries, varLabel, type VarKey } from '../lib/variables'
+import { VARIABLES, toSeries, type VarKey } from '../lib/variables'
 import { computeFit, FIT_TYPES, type FitType } from '../lib/fitting'
 
-function chartOptions(xLog: boolean, yLog: boolean, hasY2: boolean, showLegend: boolean): ChartOptions<'line'> {
+function chartOptions(xLog: boolean, yLog: boolean, showLegend: boolean): ChartOptions<'line'> {
   return {
     responsive: true,
     maintainAspectRatio: false,
@@ -16,7 +16,6 @@ function chartOptions(xLog: boolean, yLog: boolean, hasY2: boolean, showLegend: 
     scales: {
       x: { type: xLog ? 'logarithmic' : 'linear', title: { display: false } },
       y: { type: yLog ? 'logarithmic' : 'linear', title: { display: false } },
-      ...(hasY2 ? { y2: { type: 'linear' as const, position: 'right' as const, grid: { drawOnChartArea: false } } } : {}),
     },
     plugins: { legend: { display: showLegend, position: 'top' }, zoom: zoomOptions },
   }
@@ -46,7 +45,6 @@ export function MainGraph() {
   const { state, dispatch, objectSeries } = useTracker()
   const [xVar, setXVar] = useState<VarKey>('t')
   const [yVar, setYVar] = useState<VarKey>('y')
-  const [y2Var, setY2Var] = useState<VarKey | null>(null)
   const [xLog, setXLog] = useState(false)
   const [yLog, setYLog] = useState(false)
   const [showAnalysis, setShowAnalysis] = useState(false)
@@ -59,10 +57,6 @@ export function MainGraph() {
 
   const shown = state.viewObjectId === 'all' ? objectSeries : objectSeries.filter((o) => o.id === state.viewObjectId)
   const seriesByObject = useMemo(() => shown.map((o) => ({ ...o, points: toSeries(o.rows, xVar, yVar) })), [shown, xVar, yVar])
-  const series2ByObject = useMemo(
-    () => (y2Var ? shown.map((o) => ({ ...o, points: toSeries(o.rows, xVar, y2Var) })) : []),
-    [shown, xVar, y2Var],
-  )
   const totalPoints = seriesByObject.reduce((n, o) => n + o.points.length, 0)
 
   const dataXs = seriesByObject[0]?.points.map((p) => p.x) ?? []
@@ -89,9 +83,8 @@ export function MainGraph() {
     chartRef.current?.resetZoom()
   }
 
-  const multiVar = y2Var !== null
   const datasets = seriesByObject.map((o) => ({
-    label: multiVar ? `${o.label} ${varLabel(yVar)}` : o.label,
+    label: o.label,
     data: o.points,
     borderColor: o.color,
     backgroundColor: o.color,
@@ -99,23 +92,6 @@ export function MainGraph() {
     pointHoverRadius: 4,
     tension: 0.15,
   }))
-
-  if (y2Var) {
-    for (const o of series2ByObject) {
-      datasets.push({
-        label: `${o.label} ${varLabel(y2Var)}`,
-        data: o.points,
-        borderColor: o.color,
-        backgroundColor: o.color,
-        pointRadius: 1.5,
-        pointHoverRadius: 4,
-        tension: 0.15,
-        // @ts-expect-error yAxisID/borderDash non sono nel tipo base ma sono supportati da Chart.js
-        yAxisID: 'y2',
-        borderDash: [5, 3],
-      })
-    }
-  }
 
   if (fit) {
     const steps = 60
@@ -189,28 +165,6 @@ export function MainGraph() {
               ))}
             </select>
           )}
-          {y2Var ? (
-            <>
-              <select className="main-graph__object-select" value={y2Var} onChange={(e) => setY2Var(e.target.value as VarKey)}>
-                {VARIABLES.map((v) => (
-                  <option key={v.key} value={v.key}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
-              <button className="graphs__download" onClick={() => setY2Var(null)} title="Rimuovi il secondo asse Y">
-                − y2
-              </button>
-            </>
-          ) : (
-            <button
-              className="graphs__download"
-              onClick={() => setY2Var(VARIABLES.find((v) => v.key !== yVar)?.key ?? 't')}
-              title="Aggiungi un secondo asse Y con scala indipendente"
-            >
-              + y2
-            </button>
-          )}
           <button className="graphs__download" onClick={resetZoom} title="Reimposta lo zoom">
             RESET
           </button>
@@ -231,31 +185,35 @@ export function MainGraph() {
         <p className="graphs__empty">Il grafico comparirà non appena ci saranno almeno due punti tracciati.</p>
       ) : (
         <>
-          <div className="main-graph__body">
-            <div className="main-graph__ylabel">
+          {/* griglia: [asse y | grafico] sopra, [angolo | asse x] sotto. Il pulsante log di ogni
+              asse sta all'estremità dell'asse stesso (in alto per y, a destra per x). */}
+          <div className="main-graph__plot">
+            <div className="main-graph__yaxis">
               <LogToggle active={yLog} onClick={() => setYLog((v) => !v)} title="Scala logaritmica sull'asse y (richiede valori positivi)" />
               <AxisPicker value={yVar} onChange={setYVar} />
             </div>
             <div className="main-graph__canvas">
-              <Line ref={chartRef} data={data} options={chartOptions(xLog, yLog, y2Var !== null, multiVar || shown.length > 1)} />
+              <Line ref={chartRef} data={data} options={chartOptions(xLog, yLog, shown.length > 1)} />
+            </div>
+            <div className="main-graph__xaxis">
+              <AxisPicker value={xVar} onChange={setXVar} />
+              <LogToggle active={xLog} onClick={() => setXLog((v) => !v)} title="Scala logaritmica sull'asse x (richiede valori positivi)" />
             </div>
           </div>
-          <div className="main-graph__xlabel">
-            <AxisPicker value={xVar} onChange={setXVar} />
-            <LogToggle active={xLog} onClick={() => setXLog((v) => !v)} title="Scala logaritmica sull'asse x (richiede valori positivi)" />
-          </div>
-          <p className="main-graph__hint">Rotellina per zoomare, Shift+trascina per spostare la vista.</p>
+          <p className="main-graph__hint">Rotellina sul grafico: zoom; sopra un asse: zoom solo su quell'asse. Shift+trascina per spostare.</p>
         </>
       )}
       {showAnalysis && seriesByObject.length === 1 && (
         <div className="analysis-panel">
           <div className="analysis-panel__row">
             <span className="control-bar__label">Fit</span>
-            {FIT_TYPES.map((f) => (
-              <button key={f.type} className={fitType === f.type ? 'btn btn--primary' : 'btn'} onClick={() => setFitType(f.type)}>
-                {f.label}
-              </button>
-            ))}
+            <select className="main-graph__object-select analysis-panel__select" value={fitType} onChange={(e) => setFitType(e.target.value as FitType)}>
+              {FIT_TYPES.map((f) => (
+                <option key={f.type} value={f.type}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="analysis-panel__row">
             <span className="control-bar__label">Intervallo</span>

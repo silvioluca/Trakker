@@ -58,6 +58,16 @@ export function IconSkipStart({ className }: IconProps) {
   )
 }
 
+export function IconSkipEnd({ className }: IconProps) {
+  return (
+    <svg className={className} {...FILLED}>
+      <rect x="18.8" y="4" width="2.2" height="16" />
+      <polygon points="12,4 19.8,12 12,20" />
+      <polygon points="4,4 11.8,12 4,20" />
+    </svg>
+  )
+}
+
 export function IconRotate({ className }: IconProps) {
   return (
     <svg className={className} {...STROKED}>
