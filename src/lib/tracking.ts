@@ -25,11 +25,25 @@ const MIN_TEMPLATE_STDDEV = 8 // sotto questa variazione di grigio il template �
 const LOST_SCORE = 0.5 // sotto questo punteggio locale si tenta la ricerca globale
 const GLOBAL_MIN_SCORE = 0.65 // la ricerca globale deve essere molto convincente
 const RECENT_UPDATE_SCORE = 0.6 // il template recente si aggiorna solo su posizioni affidabili
+// Riconoscimento dell'oggetto perso (vedi verify e searchAround)
+const STATIC_PENALTY = 0.4 // peso di un punto lontano dall'ultima posizione dove nulla è cambiato
+const MAX_STATIC_NOISE = 8 // oltre questa variazione media si muove tutta l'immagine: criterio non valido
+const SCORE_DROP = 0.25 // calo improvviso di somiglianza che fa sospettare la perdita
+const CORE_TOLERANCE = 20 // differenza di colore al centro (0-255) oltre cui un punto perde peso in fretta
+const CONFIRMED_CONFIDENCE = 0.6 // confidenza minima se il colore conferma l'oggetto
+const LOST_CONFIDENCE = 0.3 // confidenza massima di una posizione sospetta
 
 export interface TrackState {
   box: Rect // riquadro dell'oggetto (dimensione scelta dall'utente)
   template: CV // cv.Mat originale, centrato sull'oggetto
   recent: CV | null // cv.Mat dell'ultimo frame affidabile
+  // I ritagli partono da pixel interi: scarto tra il centro vero e quello del ritaglio. Ignorarlo
+  // faceva scivolare il template recente di una frazione di pixel a ogni frame.
+  templateOff: Point
+  recentOff: Point
+  core: number[] // colore medio al centro dell'oggetto, quando è stato scelto
+  recentCore: number[] // ...e negli ultimi frame affidabili (segue i cambi di luce)
+  avgScore: number | null // somiglianza tipica degli ultimi frame
   tw: number // dimensioni del template (possono essere più grandi del riquadro, vedi sotto)
   th: number
   points: Point[] // punti per l'optical flow
@@ -74,6 +88,34 @@ function patchAt(cv: CV, img: CV, c: Point, tw: number, th: number): CV | null {
   return copy
 }
 
+/** Scarto tra c e il centro del ritaglio che patchAt prende attorno a c. */
+function patchOffset(img: CV, c: Point, tw: number, th: number): Point {
+  return {
+    x: c.x - tw / 2 - Math.round(clamp(c.x - tw / 2, 0, img.cols - tw)),
+    y: c.y - th / 2 - Math.round(clamp(c.y - th / 2, 0, img.rows - th)),
+  }
+}
+
+/** Canali di colore da confrontare: RGB, oppure il solo canale disponibile. */
+function colorChannels(img: CV): number {
+  return Math.min(3, img.channels())
+}
+
+/** Colore medio della parte centrale del riquadro centrato in c. */
+function coreMean(cv: CV, img: CV, c: Point, box: Rect): number[] {
+  const { w, h } = coreSize(box)
+  const p = patchAt(cv, img, c, w, h)
+  if (!p) return new Array(colorChannels(img)).fill(0)
+  const m = (cv.mean(p) as number[]).slice(0, colorChannels(img))
+  p.delete()
+  return m
+}
+
+/** Differenza tra due colori: quella del canale più diverso. */
+function colorDistance(a: number[], b: number[]): number {
+  return Math.max(...a.map((v, i) => Math.abs(v - b[i])))
+}
+
 function stdDev(cv: CV, m: CV): number {
   const mean = new cv.Mat()
   const sd = new cv.Mat()
@@ -88,8 +130,9 @@ function stdDev(cv: CV, m: CV): number {
 
 /** Inizializza il tracking dal riquadro disegnato dall'utente. Se l'interno è uniforme (pallina
  * a tinta unita con riquadro stretto) il template viene allargato finché include abbastanza
- * bordo/sfondo da essere riconoscibile: un template piatto non si può localizzare. */
-export function initTracking(cv: CV, gray: CV, box: Rect): TrackState {
+ * bordo/sfondo da essere riconoscibile: un template piatto non si può localizzare.
+ * `color` è lo stesso fotogramma a colori (vedi stepTracking). */
+export function initTracking(cv: CV, gray: CV, box: Rect, color: CV = gray): TrackState {
   const c = centerOf(box)
   let tw = Math.max(8, Math.round(box.width))
   let th = Math.max(8, Math.round(box.height))
@@ -105,7 +148,11 @@ export function initTracking(cv: CV, gray: CV, box: Rect): TrackState {
     th = nh
   }
   if (!template) throw new Error('Riquadro più grande del video')
-  return { box, template, recent: null, tw, th, points: seedGridPoints(box) }
+  const core = coreMean(cv, color, c, box)
+  return {
+    box, template, recent: null, tw, th, points: seedGridPoints(box),
+    templateOff: patchOffset(gray, c, tw, th), recentOff: { x: 0, y: 0 }, core, recentCore: core, avgScore: null,
+  }
 }
 
 /** Posizione prevista nel prossimo frame dagli ultimi centri (dal più vecchio al più recente):
@@ -132,9 +179,62 @@ interface Match {
   score: number
 }
 
+/** Fotogramma precedente e posizione che l'oggetto aveva lì. */
+interface Before {
+  img: CV
+  at: Point
+  radius: number // entro questa distanza l'oggetto può essersi spostato poco o essere fermo
+}
+
+/** Per ogni posizione del template nella regione: true se lì nulla è cambiato rispetto al
+ * fotogramma precedente. null se il criterio non è applicabile (si muove tutta l'immagine). */
+function staticMap(cv: CV, region: CV, prev: CV, rect: CV, tw: number, th: number): { data: Float32Array; limit: number; cols: number; free: () => void } | null {
+  const before = prev.roi(rect)
+  const diff = new cv.Mat()
+  const avg = new cv.Mat()
+  try {
+    cv.absdiff(region, before, diff)
+    diff.convertTo(diff, cv.CV_32F)
+    cv.blur(diff, avg, new cv.Size(tw, th))
+    const data = avg.data32F as Float32Array
+    // rumore di fondo: la variazione delle zone ferme, che sono la maggior parte
+    const sample: number[] = []
+    const step = Math.max(1, Math.floor(data.length / 400))
+    for (let i = 0; i < data.length; i += step) sample.push(data[i])
+    const noise = sample.sort((a, b) => a - b)[Math.floor(sample.length * 0.25)]
+    if (noise > MAX_STATIC_NOISE) {
+      avg.delete()
+      return null
+    }
+    return { data, limit: noise * 1.35 + 0.5, cols: avg.cols, free: () => avg.delete() }
+  } finally {
+    before.delete()
+    diff.delete()
+  }
+}
+
+/** Colore del centro dell'oggetto: lì, a differenza del resto del riquadro, non c'è sfondo. */
+interface Core {
+  color: CV // fotogramma corrente a colori
+  values: number[][] // colori attesi
+  w: number // lati dell'area centrale
+  h: number
+}
+
+function coreSize(box: Rect): { w: number; h: number } {
+  return { w: Math.max(3, Math.round(box.width * 0.4)), h: Math.max(3, Math.round(box.height * 0.4)) }
+}
+
+function coreOf(state: TrackState, color: CV): Core {
+  return { color, values: [state.core, state.recentCore], ...coreSize(state.box) }
+}
+
 /** Cerca il template in un'area (centro c, semi-ampiezza margin oltre il template) e ritorna il
- * centro del miglior punto, raffinato al sotto-pixel con un'interpolazione parabolica. */
-function searchAround(cv: CV, img: CV, tpl: CV, c: Point, margin: number): Match | null {
+ * centro del miglior punto, raffinato al sotto-pixel con un'interpolazione parabolica.
+ * Se l'oggetto si è spostato, dove è arrivato l'immagine è cambiata: un punto lontano dall'ultima
+ * posizione e identico a prima è sfondo che gli somiglia, e viene penalizzato. Conta anche il
+ * colore al centro: il template contiene pure lo sfondo attorno, che altrimenti lo trattiene. */
+function searchAround(cv: CV, img: CV, tpl: CV, off: Point, c: Point, margin: number, before: Before | null, core: Core): Match | null {
   const tw = tpl.cols
   const th = tpl.rows
   const x0 = Math.round(clamp(c.x - tw / 2 - margin, 0, img.cols - 1))
@@ -142,10 +242,37 @@ function searchAround(cv: CV, img: CV, tpl: CV, c: Point, margin: number): Match
   const x1 = Math.round(clamp(c.x + tw / 2 + margin, 0, img.cols))
   const y1 = Math.round(clamp(c.y + th / 2 + margin, 0, img.rows))
   if (x1 - x0 < tw || y1 - y0 < th) return null
-  const region = img.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0))
+  const rect = new cv.Rect(x0, y0, x1 - x0, y1 - y0)
+  const region = img.roi(rect)
   const res = new cv.Mat()
+  const still = before && before.img.cols === img.cols && before.img.rows === img.rows ? staticMap(cv, region, before.img, rect, tw, th) : null
+  const halfW = tw >> 1
+  const halfH = th >> 1
+  const penalty = (yy: number, xx: number) =>
+    still && before &&
+    Math.hypot(x0 + xx + tw / 2 - before.at.x, y0 + yy + th / 2 - before.at.y) > before.radius &&
+    still.data[(yy + halfH) * still.cols + xx + halfW] < still.limit
+      ? STATIC_PENALTY
+      : 1
+  const centers = new cv.Mat()
   try {
     cv.matchTemplate(region, tpl, res, cv.TM_CCOEFF_NORMED)
+    const colorRegion = core.color.roi(rect)
+    cv.blur(colorRegion, centers, new cv.Size(core.w, core.h))
+    colorRegion.delete()
+    const centerData = centers.data as Uint8Array
+    const channels = centers.channels()
+    const compared = colorChannels(centers)
+    const coreWeight = (yy: number, xx: number) => {
+      const at = ((yy + halfH) * centers.cols + xx + halfW) * channels
+      let nearest = Infinity
+      for (const value of core.values) {
+        let d = 0
+        for (let i = 0; i < compared; i++) d = Math.max(d, Math.abs(centerData[at + i] - value[i]))
+        nearest = Math.min(nearest, d)
+      }
+      return Math.exp(-0.5 * (nearest / CORE_TOLERANCE) ** 2)
+    }
     // Scelta del massimo pesata con la vicinanza a c (la predizione): a parità di somiglianza
     // vince la posizione coerente con la traiettoria. Evita che il template "resti agganciato"
     // allo sfondo dove l'oggetto si trovava un fotogramma prima. Il punteggio restituito è
@@ -161,7 +288,7 @@ function searchAround(cv: CV, img: CV, tpl: CV, c: Point, margin: number): Match
         const v = data[yy * res.cols + xx]
         if (!Number.isFinite(v)) continue
         const dx = x0 + xx + tw / 2 - c.x
-        const w = v * Math.exp(-0.5 * (dx * dx + dy * dy) / (sigma * sigma))
+        const w = v * coreWeight(yy, xx) * penalty(yy, xx) * Math.exp(-0.5 * (dx * dx + dy * dy) / (sigma * sigma))
         if (w > bestW) {
           bestW = w
           x = xx
@@ -170,7 +297,7 @@ function searchAround(cv: CV, img: CV, tpl: CV, c: Point, margin: number): Match
       }
     }
     if (bestW === -Infinity) return null
-    const mm = { maxVal: data[y * res.cols + x] }
+    const score = Math.max(0, data[y * res.cols + x]) * penalty(y, x)
     const at = (yy: number, xx: number) => res.floatAt(yy, xx)
     const sub = (l: number, m: number, r: number) => {
       const d = l - 2 * m + r
@@ -178,26 +305,28 @@ function searchAround(cv: CV, img: CV, tpl: CV, c: Point, margin: number): Match
     }
     const dx = x > 0 && x < res.cols - 1 ? sub(at(y, x - 1), at(y, x), at(y, x + 1)) : 0
     const dy = y > 0 && y < res.rows - 1 ? sub(at(y - 1, x), at(y, x), at(y + 1, x)) : 0
-    return { center: { x: x0 + x + dx + tw / 2, y: y0 + y + dy + th / 2 }, score: Math.max(0, mm.maxVal) }
+    return { center: { x: x0 + x + dx + tw / 2 + off.x, y: y0 + y + dy + th / 2 + off.y }, score }
   } finally {
     region.delete()
     res.delete()
+    centers.delete()
+    still?.free()
   }
 }
 
 /** Miglior corrispondenza tra template originale e recente attorno a c. */
-function bestAround(cv: CV, img: CV, state: TrackState, c: Point, margin: number): Match | null {
+function bestAround(cv: CV, img: CV, state: TrackState, c: Point, margin: number, before: Before | null, color: CV): Match | null {
   let best: Match | null = null
-  for (const tpl of [state.template, state.recent]) {
+  for (const [tpl, off] of [[state.template, state.templateOff], [state.recent, state.recentOff]]) {
     if (!tpl) continue
-    const m = searchAround(cv, img, tpl, c, margin)
+    const m = searchAround(cv, img, tpl, off, c, margin, before, coreOf(state, color))
     if (m && (!best || m.score > best.score)) best = m
   }
   return best
 }
 
 /** Ricerca su tutto il frame a 1/4 di risoluzione, poi raffinata a piena risoluzione. */
-function globalSearch(cv: CV, img: CV, state: TrackState): Match | null {
+function globalSearch(cv: CV, img: CV, state: TrackState, before: Before, color: CV): Match | null {
   if (state.tw < 16 || state.th < 16) return null // template troppo piccolo da rimpicciolire
   const small = new cv.Mat()
   const smallTpl = new cv.Mat()
@@ -213,7 +342,7 @@ function globalSearch(cv: CV, img: CV, state: TrackState): Match | null {
     const mm = cv.minMaxLoc(res)
     if (!Number.isFinite(mm.maxVal)) return null
     const coarse = { x: (mm.maxLoc.x + smallTpl.cols / 2) * 4, y: (mm.maxLoc.y + smallTpl.rows / 2) * 4 }
-    return bestAround(cv, img, state, coarse, 8)
+    return bestAround(cv, img, state, coarse, 8, before, color)
   } finally {
     small.delete()
     smallTpl.delete()
@@ -353,14 +482,37 @@ function blobCandidate(cv: CV, fgIn: ForegroundInput, state: TrackState, pred: P
 
 /** Somiglianza (0..1) dell'immagine in c con il migliore dei due template, con un piccolo
  * margine per assorbire l'errore di posizione del candidato. */
-function scoreAt(cv: CV, img: CV, state: TrackState, c: Point): Match | null {
-  return bestAround(cv, img, state, c, 3)
+function scoreAt(cv: CV, img: CV, state: TrackState, c: Point, before: Before, color: CV): Match | null {
+  return bestAround(cv, img, state, c, 3, before, color)
+}
+
+/** Controlla che nel punto trovato ci sia davvero l'oggetto. Quando sparisce (coperto o fuori
+ * campo) resta sempre un pezzo di sfondo che gli somiglia un po': lo tradiscono il calo improvviso
+ * di somiglianza e il colore al centro diverso. In quel caso abbassa la confidenza, così viene
+ * chiesto all'utente dov'è l'oggetto, e il template non "impara" lo sfondo. */
+function verify(cv: CV, color: CV, state: TrackState, m: Match): Match {
+  const core = coreMean(cv, color, m.center, state.box)
+  const coreDiff = Math.min(colorDistance(core, state.core), colorDistance(core, state.recentCore))
+  const dropped = state.avgScore !== null && m.score < state.avgScore - SCORE_DROP
+  const suspicious = (dropped && coreDiff > 12) || (m.score < 0.75 && coreDiff > 30) || coreDiff > 60
+  if (suspicious) return { ...m, score: Math.min(m.score, LOST_CONFIDENCE) }
+  if (m.score < CONFIRMED_CONFIDENCE && coreDiff < 15) {
+    // La somiglianza cala anche solo perché è cambiato lo sfondo attorno: se al centro c'è il
+    // colore giusto e tutt'intorno no, l'oggetto è lì.
+    const { width: w, height: h } = state.box
+    const around = [{ x: w, y: 0 }, { x: -w, y: 0 }, { x: 0, y: h }, { x: 0, y: -h }]
+    const isolated = around.every((o) => colorDistance(core, coreMean(cv, color, { x: m.center.x + o.x * 0.8, y: m.center.y + o.y * 0.8 }, state.box)) > 30)
+    if (isolated) return { ...m, score: CONFIRMED_CONFIDENCE }
+  }
+  return m
 }
 
 /**
  * Avanza il tracking di un frame.
  * @param history ultimi centri noti dell'oggetto in frame consecutivi (dal più vecchio), fino al
  *   frame precedente incluso: servono a prevedere il moto. Se vuoto si usa il riquadro attuale.
+ * @param color il frame corrente a colori (RGBA): in scala di grigi una pallina arancione su un
+ *   muro verde quasi non si distingue. Va passato sempre o mai, anche a initTracking.
  */
 export function stepTracking(
   cv: CV,
@@ -370,6 +522,7 @@ export function stepTracking(
   searchMargin = DEFAULT_SEARCH_MARGIN,
   history: Point[] = [],
   fgIn: ForegroundInput | null = null,
+  color: CV = currGray,
 ): StepResult {
   const hist = history.length > 0 ? history : [centerOf(state.box)]
   const pred = predictNext(hist)!
@@ -383,22 +536,24 @@ export function stepTracking(
   const withArea: TrackState = { ...state, objArea }
   if (fgIn && objArea) {
     const blob = blobCandidate(cv, fgIn, withArea, pred.at, margin)
-    if (blob && blob.score >= MIN_BLOB_SCORE) return finish(cv, currGray, withArea, blob)
+    if (blob && blob.score >= MIN_BLOB_SCORE) return finish(cv, currGray, color, withArea, blob)
   }
 
   // 2) Altrimenti template matching attorno alla predizione + optical flow
+  const last = hist[hist.length - 1]
+  const before: Before = { img: prevGray, at: last, radius: Math.min(state.tw, state.th) / 2 }
   const candidates: Match[] = []
-  const local = bestAround(cv, currGray, state, pred.at, margin)
+  const local = bestAround(cv, currGray, state, pred.at, margin, before, color)
   if (local) candidates.push(local)
   const flow = flowCandidate(cv, prevGray, currGray, state)
   if (flow) {
-    const s = scoreAt(cv, currGray, state, flow)
+    const s = scoreAt(cv, currGray, state, flow, before, color)
     if (s) candidates.push(s)
   }
   let best = candidates.reduce<Match | null>((b, m) => (!b || m.score > b.score ? m : b), null)
 
   if (!best || best.score < LOST_SCORE) {
-    const g = globalSearch(cv, currGray, state)
+    const g = globalSearch(cv, currGray, state, before, color)
     if (g && g.score >= GLOBAL_MIN_SCORE && (!best || g.score > best.score)) best = g
   }
 
@@ -406,24 +561,29 @@ export function stepTracking(
     // nessun candidato valido: resta fermo all'ultima posizione, confidenza nulla
     return { center: centerOf(state.box), box: state.box, state: { ...withArea, points: seedGridPoints(state.box) }, confidence: 0 }
   }
+  best = verify(cv, color, state, best)
   // Se lo sfondo è noto ma nessuna regione in movimento conferma la posizione, il template da
   // solo tende ad "agganciarsi" allo sfondo dove l'oggetto era: confidenza limitata, così
   // viene chiesta una conferma all'utente invece di proseguire su un punto sbagliato.
   if (fgIn && objArea) best = { ...best, score: Math.min(best.score, NO_BLOB_MAX_CONFIDENCE) }
-  return finish(cv, currGray, withArea, best)
+  return finish(cv, currGray, color, withArea, best)
 }
 
-function finish(cv: CV, img: CV, state: TrackState, best: Match): StepResult {
+function finish(cv: CV, img: CV, color: CV, state: TrackState, best: Match): StepResult {
   const box = boxAt(best.center, state.box)
-  let recent = state.recent
+  let { recent, recentOff, recentCore, avgScore } = state
   if (best.score >= RECENT_UPDATE_SCORE) {
     const p = patchAt(cv, img, best.center, state.tw, state.th)
     if (p) {
       recent?.delete()
       recent = p
+      recentOff = patchOffset(img, best.center, state.tw, state.th)
+      const now = coreMean(cv, color, best.center, state.box)
+      recentCore = recentCore.map((v, i) => v * 0.8 + now[i] * 0.2)
     }
   }
-  return { center: best.center, box, state: { ...state, box, recent, points: seedGridPoints(box) }, confidence: best.score }
+  avgScore = avgScore === null ? best.score : avgScore * 0.7 + best.score * 0.3
+  return { center: best.center, box, state: { ...state, box, recent, recentOff, recentCore, avgScore, points: seedGridPoints(box) }, confidence: best.score }
 }
 
 export function disposeTrackState(state: TrackState) {

@@ -298,7 +298,8 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     function loop() {
       const v = videoRef.current
       const r = rangeRef.current
-      if (v && r) {
+      // a video già in pausa (es. si è appena premuto "vai all'inizio") la posizione non va toccata
+      if (v && r && !v.paused) {
         const ef = endFrameRef.current()
         if (frameIndexFromTime(v.currentTime, fpsNowRef.current()) > ef) {
           // fine dell'intervallo: ferma e blocca la riproduzione sull'ultimo fotogramma
@@ -559,13 +560,15 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const video = videoRef.current
     const canvas = canvasRef.current
     if (!cv || !video || !canvas || trackStatesRef.current.size === 0) return
-    const gray = captureGray(cv, video)
+    const rgba = captureRgba(cv, video)
+    const gray = trackingImage(cv, rgba)
     for (const obj of stateRef.current.objects) {
       const old = trackStatesRef.current.get(obj.id)
       if (!old || !obj.roiBox) continue
       disposeTrackState(old)
-      trackStatesRef.current.set(obj.id, initTracking(cv, gray, obj.roiBox))
+      trackStatesRef.current.set(obj.id, initTracking(cv, gray, obj.roiBox, rgba))
     }
+    rgba.delete()
     if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
     prevGrayRef.current = gray
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -594,7 +597,9 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     // anteprima di ciò che "vede" il tracker (canale scelto, equalizzazione, filtro rumore)
     const cv = cvRef.current
     if (stateRef.current.trackerPreview && cv) {
-      const gray = captureGray(cv, video)
+      const rgba = captureRgba(cv, video)
+      const gray = trackingImage(cv, rgba)
+      rgba.delete()
       cv.imshow(canvas, gray)
       gray.delete()
       return
@@ -852,37 +857,38 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     return ctx.getImageData(0, 0, width, height)
   }
 
-  function trackingImage(cv: CV, image: ImageData): CV {
+  /** Immagine a un canale su cui lavora il tracker, dal fotogramma a colori. */
+  function trackingImage(cv: CV, rgba: CV): CV {
     const st = stateRef.current
-    const src = cv.matFromImageData(image)
-    const gray = toTrackingImage(cv, src, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
-    src.delete()
-    return gray
+    return toTrackingImage(cv, rgba, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
   }
 
-  /** Copia RGB ridotta di un fotogramma, per la sottrazione dello sfondo. */
-  function smallRgb(cv: CV, image: ImageData, scale: number): CV {
-    const rgba = cv.matFromImageData(image)
+  function captureRgba(cv: CV, video: HTMLVideoElement): CV {
+    return cv.matFromImageData(captureImage(video))
+  }
+
+  /** Copia RGB ridotta del fotogramma corrente, per la sottrazione dello sfondo. */
+  function captureSmallRgb(cv: CV, video: HTMLVideoElement, scale: number): CV {
+    const rgba = captureRgba(cv, video)
     const small = toSmallRgb(cv, rgba, scale)
     rgba.delete()
     return small
   }
 
-  function captureGray(cv: CV, video: HTMLVideoElement): CV {
-    return trackingImage(cv, captureImage(video))
-  }
-
   /** (Ri)inizializza il tracker di un oggetto dal riquadro disegnato su un dato fotogramma. */
   function seedTracker(cv: CV, objectId: string, image: ImageData, box: Rect) {
-    const gray = trackingImage(cv, image)
+    const rgba = cv.matFromImageData(image)
+    const gray = trackingImage(cv, rgba)
     try {
-      const next = initTracking(cv, gray, box)
+      const next = initTracking(cv, gray, box, rgba)
       const old = trackStatesRef.current.get(objectId)
       if (old) disposeTrackState(old)
       trackStatesRef.current.set(objectId, next)
     } catch (err) {
       gray.delete()
       throw err
+    } finally {
+      rgba.delete()
     }
     if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
     prevGrayRef.current = gray
@@ -1324,18 +1330,24 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const bg = backgroundRef.current
     if (bg && prevSmallRef.current?.frame !== prevFrame) {
       prevSmallRef.current?.mat.delete()
-      prevSmallRef.current = { frame: prevFrame, mat: smallRgb(cv, captureImage(video), bg.scale) }
+      prevSmallRef.current = { frame: prevFrame, mat: captureSmallRgb(cv, video, bg.scale) }
     }
     await stepOneFrame(video, meta.fps, 1)
-    const image = captureImage(video)
-    const currGray = trackingImage(cv, image)
-    const currSmall = bg ? smallRgb(cv, image, bg.scale) : null
+    const currRgba = captureRgba(cv, video)
+    const currGray = trackingImage(cv, currRgba)
+    const currSmall = bg ? toSmallRgb(cv, currRgba, bg.scale) : null
     const fgIn = bg && currSmall && prevSmallRef.current ? { background: bg.mat, prev: prevSmallRef.current.mat, curr: currSmall, scale: bg.scale } : null
     const results: { objectId: string; confidence: number }[] = []
 
     for (const [objectId, ts] of trackStatesRef.current) {
       const history = recentCenters(objectId, prevFrame)
-      const result = stepTracking(cv, prevGrayRef.current, currGray, ts, stateRef.current.searchMargin, history, fgIn)
+      const result = stepTracking(cv, prevGrayRef.current, currGray, ts, stateRef.current.searchMargin, history, fgIn, currRgba)
+      results.push({ objectId, confidence: result.confidence })
+      if (isLost(result.confidence)) {
+        // posizione non attendibile: non finisce nei dati, la indicherà l'utente
+        trackStatesRef.current.set(objectId, { ...result.state, box: ts.box, points: ts.points, avgScore: ts.avgScore })
+        continue
+      }
       trackStatesRef.current.set(objectId, result.state)
       dispatch({
         type: 'ADD_OR_UPDATE_FRAME',
@@ -1348,9 +1360,9 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
         },
       })
       dispatch({ type: 'SET_ROI_BOX', objectId, box: result.box })
-      results.push({ objectId, confidence: result.confidence })
     }
 
+    currRgba.delete()
     if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
     prevGrayRef.current = currGray
     if (currSmall) {
@@ -1358,6 +1370,26 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       prevSmallRef.current = { frame: frameIndexFromTime(video.currentTime, meta.fps), mat: currSmall }
     }
     return results
+  }
+
+  function isLost(confidence: number): boolean {
+    return !Number.isFinite(confidence) || confidence < stateRef.current.confidenceThreshold
+  }
+
+  /** L'oggetto non si vede in questo fotogramma: lo si lascia senza punto e si prova col successivo. */
+  function skipLostFrame() {
+    dispatch({ type: 'SET_LOW_CONFIDENCE', id: null })
+    correctionResolveRef.current?.()
+    correctionResolveRef.current = null
+  }
+
+  /** Richiama l'attenzione quando serve l'utente: vibrazione e video riportato sullo schermo. */
+  function alertLost() {
+    navigator.vibrate?.(200)
+    const wrap = wrapRef.current
+    if (!wrap) return
+    const r = wrap.getBoundingClientRect()
+    if (r.top < 0 || r.bottom > window.innerHeight) wrap.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
   function waitForCorrection(): Promise<void> {
@@ -1396,7 +1428,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     try {
       for (let i = 0; i < count; i++) {
         await seekAndWait(video, start + ((end - start) * i) / (count - 1))
-        frames.push(smallRgb(cv, captureImage(video), scale))
+        frames.push(captureSmallRgb(cv, video, scale))
       }
       const mat = medianBackground(cv, frames)
       backgroundRef.current?.mat.delete()
@@ -1410,6 +1442,12 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
 
   async function startAuto() {
     if (stateRef.current.autoRunning) return
+    videoRef.current?.pause()
+    setErrorMsg(null)
+    if (currentFrameIndex() >= endFrame()) {
+      setErrorMsg(`Sei già alla fine ${rangeRef.current ? 'della sezione' : 'del video'}: torna a un fotogramma precedente e premi Avvia.`)
+      return
+    }
     stopRequestedRef.current = false
     dispatch({ type: 'SET_AUTO_RUNNING', running: true })
     if (!(await ensureCv())) {
@@ -1428,8 +1466,9 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       if (!results) break
       for (const r of results) {
         if (stopRequestedRef.current) break
-        if (!Number.isFinite(r.confidence) || r.confidence < stateRef.current.confidenceThreshold) {
+        if (isLost(r.confidence)) {
           dispatch({ type: 'SET_LOW_CONFIDENCE', id: r.objectId })
+          alertLost()
           await waitForCorrection()
         }
       }
@@ -1456,6 +1495,8 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   }))
 
   const hasVideo = state.mode !== 'idle'
+  // durante il tracking automatico è lui a muovere il video
+  const canNavigate = hasVideo && !state.autoRunning
   const duration = state.videoMeta?.duration ?? 0
   const fps = state.videoMeta?.fps ?? 0
   const fpsStep = state.videoMeta ? 1 / state.videoMeta.fps : 0.01
@@ -1463,6 +1504,10 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const totalFrames = Math.round(duration * fps)
   const rangeStartVal = range?.start ?? 0
   const rangeEndVal = range?.end ?? duration
+  // con una sezione impostata tempo e fotogrammi si riferiscono alla sua fine, non a tutto il video
+  const shownEndTime = range ? range.end : duration
+  const shownEndFrame = range ? Math.round(range.end * fps) : totalFrames
+  const sectionName = range ? 'della sezione' : 'del video'
   const pct = (t: number) => (duration > 0 ? (t / duration) * 100 : 0)
   const activeObject = state.objects.find((o) => o.id === state.activeObjectId)
   // Avvia/Ferma sul video: in automatico, appena c'è un riquadro da seguire
@@ -1472,7 +1517,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const helperText = errorMsg
     ? errorMsg
     : lowConfidenceObject
-    ? `Confidenza bassa su "${lowConfidenceObject.label}": clicca sulla posizione corretta per continuare.`
+    ? `Ho perso "${lowConfidenceObject.label}": tocca il suo centro sul video e il tracking riprende da lì.`
     : state.placingAxes
       ? !state.axes.origin
         ? 'Clicca per posizionare l’origine degli assi.'
@@ -1542,6 +1587,16 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
           {cvFailed ? 'Tracking automatico non caricato: controlla la connessione e premi Avvia per riprovare' : 'Preparo il tracking automatico…'}
         </div>
       )}
+      {lowConfidenceObject && (
+        <div className="video-stage__lost" role="alert">
+          <span>
+            <strong>Ho perso “{lowConfidenceObject.label}”</strong> al fotogramma {currentFrameNum}. Tocca il suo centro.
+          </span>
+          <button className="btn" onClick={skipLostFrame} title="Lascia questo fotogramma senza punto e prova col successivo">
+            Non si vede, salta
+          </button>
+        </div>
+      )}
       {showAutoButton && (
         <button
           className={state.autoRunning ? 'btn video-stage__auto-btn video-stage__auto-btn--running' : 'btn btn--primary video-stage__auto-btn'}
@@ -1598,12 +1653,12 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
           step={fpsStep}
           value={clamp(state.currentTime, rangeStartVal, rangeEndVal)}
           onChange={onSeekInput}
-          disabled={!hasVideo}
+          disabled={!canNavigate}
           aria-label="Posizione nel video"
         />
         <div className="player-bar__info">
           <span className="player-bar__time">
-            {fmtTime(fps > 0 ? frameTime(currentFrameNum, fps) : state.currentTime)} / {fmtTime(duration)}
+            {fmtTime(fps > 0 ? frameTime(currentFrameNum, fps) : state.currentTime)} / {fmtTime(shownEndTime)}
           </span>
           {range && (
             <button className="player-bar__range" onClick={() => setRange(null)} disabled={state.autoRunning} title="Torna a tutto il video">
@@ -1611,24 +1666,24 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
             </button>
           )}
           <span className="player-bar__frame">
-            F {currentFrameNum}/{totalFrames}
+            F {currentFrameNum}/{shownEndFrame}
           </span>
         </div>
         <div className="player-bar__row">
           <div className="player-bar__group">
-            <button className="btn btn--icon" onClick={() => void skipToStart()} disabled={!hasVideo} title="Vai all'inizio dell'intervallo (Home)">
+            <button className="btn btn--icon" onClick={() => void skipToStart()} disabled={!canNavigate} title={`Vai all'inizio ${sectionName} (Home)`}>
               <IconSkipStart />
             </button>
-            <button className="btn btn--icon" onClick={() => void stepBackward()} disabled={!hasVideo} title="Frame precedente (←)">
+            <button className="btn btn--icon" onClick={() => void stepBackward()} disabled={!canNavigate} title="Frame precedente (←)">
               <IconStepBack />
             </button>
-            <button className="btn btn--icon btn--primary" onClick={playPause} disabled={!hasVideo} title={isPlaying ? 'Pausa (spazio)' : 'Play (spazio)'}>
+            <button className="btn btn--icon btn--primary" onClick={playPause} disabled={!canNavigate} title={isPlaying ? 'Pausa (spazio)' : 'Play (spazio)'}>
               {isPlaying ? <IconPause /> : <IconPlay />}
             </button>
-            <button className="btn btn--icon" onClick={() => void stepForward()} disabled={!hasVideo} title="Frame successivo (→)">
+            <button className="btn btn--icon" onClick={() => void stepForward()} disabled={!canNavigate} title="Frame successivo (→)">
               <IconStepForward />
             </button>
-            <button className="btn btn--icon" onClick={() => void skipToEnd()} disabled={!hasVideo} title="Vai alla fine dell'intervallo (Fine)">
+            <button className="btn btn--icon" onClick={() => void skipToEnd()} disabled={!canNavigate} title={`Vai alla fine ${sectionName} (Fine)`}>
               <IconSkipEnd />
             </button>
           </div>
