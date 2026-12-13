@@ -43,6 +43,10 @@ export function loadOpenCv(): Promise<CV> {
     }
     document.head.appendChild(script)
   })
+  // rete assente o instabile: la prossima chiamata riprova invece di restituire lo stesso errore
+  readyPromise.catch(() => {
+    readyPromise = null
+  })
 
   return readyPromise
 }

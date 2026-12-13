@@ -1,7 +1,8 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties, type PointerEvent } from 'react'
 import { useTracker } from '../state/TrackerContext'
 import { loadOpenCv, type CV } from '../lib/opencvLoader'
-import { detectFps, frameIndexFromTime, frameSeekTime, frameTime, seekAndWait, stepOneFrame } from '../lib/frameStepper'
+import { detectFps, frameIndexFromTime, frameSeekTime, frameTime, primeFirstFrame, seekAndWait, stepOneFrame } from '../lib/frameStepper'
+import { readMp4Fps } from '../lib/videoInfo'
 import { disposeTrackState, initTracking, stepTracking, type TrackState } from '../lib/tracking'
 import { frameFilter, toTrackingImage } from '../lib/preprocess'
 import { BACKGROUND_SAMPLES, foregroundScale, medianBackground, toSmallRgb } from '../lib/background'
@@ -56,6 +57,9 @@ interface DrawCtx {
   halo: boolean
 }
 const MAX_ZOOM = 4
+// Lato massimo dell'immagine di lavoro sui dispositivi touch: un video 4K occupa 33 MB a
+// fotogramma e blocca un telefono per secondi. Il Full HD resta alla sua risoluzione.
+const MAX_TOUCH_SIDE = 1920
 
 function getNativePoint(e: { clientX: number; clientY: number }, canvas: HTMLCanvasElement): Point {
   const rect = canvas.getBoundingClientRect()
@@ -111,33 +115,42 @@ async function ensureFiniteDuration(video: HTMLVideoElement): Promise<void> {
   await seekAndWait(video, 0)
 }
 
-function applyCanvasSize(canvas: HTMLCanvasElement, video: HTMLVideoElement, rotation: Rotation) {
-  const swapped = rotation === 90 || rotation === 270
-  canvas.width = swapped ? video.videoHeight : video.videoWidth
-  canvas.height = swapped ? video.videoWidth : video.videoHeight
+/** Dimensioni dell'immagine di lavoro: quelle del video (ruotato), ridotte sui dispositivi touch
+ * se il video è più grande del necessario. */
+function workingSize(video: HTMLVideoElement, rotation: Rotation): { width: number; height: number } {
+  const longest = Math.max(video.videoWidth, video.videoHeight)
+  const s = isCoarsePointer() && longest > MAX_TOUCH_SIDE ? MAX_TOUCH_SIDE / longest : 1
+  const w = Math.round(video.videoWidth * s)
+  const h = Math.round(video.videoHeight * s)
+  return rotation === 90 || rotation === 270 ? { width: h, height: w } : { width: w, height: h }
 }
 
-function paintFrame(ctx: CanvasRenderingContext2D, video: HTMLVideoElement, canvas: HTMLCanvasElement, rotation: Rotation, filter = 'none') {
+function paintFrame(ctx: CanvasRenderingContext2D, video: HTMLVideoElement, rotation: Rotation, filter = 'none') {
+  const { width, height } = ctx.canvas
+  const swapped = rotation === 90 || rotation === 270
+  const w = swapped ? height : width
+  const h = swapped ? width : height
   ctx.save()
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.clearRect(0, 0, width, height)
   // luminosità/contrasto/saturazione (ignorato dai browser che non supportano ctx.filter)
   ctx.filter = filter
-  ctx.translate(canvas.width / 2, canvas.height / 2)
+  ctx.translate(width / 2, height / 2)
   ctx.rotate((rotation * Math.PI) / 180)
-  ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight)
+  ctx.drawImage(video, -w / 2, -h / 2, w, h)
   ctx.restore()
 }
 
-/** Dimensiona il canvas (in px assoluti) perché stia dentro al contenitore a altezza fissa
- * mantenendo l'aspect ratio ("contain"), poi applica lo zoom sopra a quella misura base. Un
+/** Dimensiona i canvas sovrapposti (in px assoluti) perché stiano dentro al contenitore a altezza
+ * fissa mantenendo l'aspect ratio ("contain"), poi applica lo zoom sopra a quella misura base. Un
  * contenitore a altezza fissa è necessario perché lo zoom non deve mai far cambiare le
  * dimensioni del pannello: deve solo rendere il contenuto scorrevole al suo interno. */
 function updateCanvasDisplaySize(canvas: HTMLCanvasElement, wrap: HTMLElement, zoom: number) {
-  if (canvas.width === 0 || canvas.height === 0) return
+  const layers = canvas.parentElement
+  if (!layers || canvas.width === 0 || canvas.height === 0) return
   const containScale = Math.min(wrap.clientWidth / canvas.width, wrap.clientHeight / canvas.height)
   const scale = containScale * zoom
-  canvas.style.width = `${canvas.width * scale}px`
-  canvas.style.height = `${canvas.height * scale}px`
+  layers.style.width = `${canvas.width * scale}px`
+  layers.style.height = `${canvas.height * scale}px`
 }
 
 function fmtTime(t: number): string {
@@ -166,7 +179,17 @@ function findNearbyPoint(point: Point, objects: TrackedObject[], radius: number)
 export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStage({ file }, ref) {
   const { state, dispatch } = useTracker()
   const videoRef = useRef<HTMLVideoElement>(null)
+  // Tre immagini della stessa dimensione: il fotogramma visibile (ridipinto solo quando cambia),
+  // i disegni sopra (asta, riquadri, punti: ridisegnati a ogni tocco) e una copia fuori schermo da
+  // cui il tracker legge i pixel. Ridipingere il video a ogni movimento del dito bloccava i telefoni.
+  const frameCanvasRef = useRef<HTMLCanvasElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const workCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const overlayRafRef = useRef<number | null>(null)
+  // riquadri disegnati prima che OpenCV fosse pronto, con l'immagine su cui inizializzare il tracker
+  const pendingSeedsRef = useRef<Map<string, { image: ImageData; box: Rect }>>(new Map())
+  // posizione a schermo del video all'ultimo tocco (vedi l'effetto che annulla gli spostamenti)
+  const touchedTopRef = useRef<number | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
   const cvRef = useRef<CV | null>(null)
   const trackStatesRef = useRef<Map<string, TrackState>>(new Map())
@@ -184,9 +207,11 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const stopRequestedRef = useRef(false)
   const correctionResolveRef = useRef<(() => void) | null>(null)
   const objectUrlRef = useRef<string | null>(null)
+  const paintVideoRef = useRef<() => void>(() => {})
   const redrawRef = useRef<() => void>(() => {})
 
   const [cvReady, setCvReady] = useState(false)
+  const [cvFailed, setCvFailed] = useState(false)
   const [draftRect, setDraftRect] = useState<Rect | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -213,12 +238,42 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const stateRef = useRef(state)
   stateRef.current = state
 
+  /** Carica il motore di tracking e inizializza gli oggetti già selezionati nel frattempo. */
+  async function ensureCv(): Promise<boolean> {
+    if (cvRef.current) return true
+    setCvFailed(false)
+    try {
+      const cv = await loadOpenCv()
+      if (!cvRef.current) {
+        cvRef.current = cv
+        for (const [objectId, seed] of pendingSeedsRef.current) seedTracker(cv, objectId, seed.image, seed.box)
+        pendingSeedsRef.current.clear()
+        setCvReady(true)
+      }
+      return true
+    } catch (err) {
+      console.error('Caricamento di OpenCV fallito', err)
+      setCvFailed(true)
+      return false
+    }
+  }
+
   useEffect(() => {
-    loadOpenCv().then((cv) => {
-      cvRef.current = cv
-      setCvReady(true)
-    })
+    void ensureCv()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Fissare l'asta o il riquadro fa comparire comandi sopra il video: senza questa correzione il
+  // video si sposta sotto al dito e il gesto successivo cade nel punto sbagliato (o fuori, e il
+  // browser lo scambia per uno scroll).
+  useLayoutEffect(() => {
+    const before = touchedTopRef.current
+    const wrap = wrapRef.current
+    touchedTopRef.current = null
+    if (before === null || !wrap) return
+    const shift = wrap.getBoundingClientRect().top - before
+    if (Math.abs(shift) >= 1) window.scrollBy({ top: shift, behavior: 'instant' })
+  }, [state.mode, state.calibration, state.axes, state.placingAxes])
 
   // Cancella il punto selezionato con Canc/Backspace (se non si sta scrivendo in un campo)
   useEffect(() => {
@@ -252,6 +307,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
           return
         }
       }
+      paintVideoRef.current()
       redrawRef.current()
       rafId = requestAnimationFrame(loop)
     }
@@ -265,9 +321,11 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
         cancelAnimationFrame(rafId)
         rafId = null
       }
+      paintVideoRef.current()
       redrawRef.current()
     }
     function onSeeked() {
+      paintVideoRef.current()
       redrawRef.current()
       if (videoRef.current) dispatch({ type: 'SET_CURRENT_TIME', time: videoRef.current.currentTime })
     }
@@ -312,8 +370,9 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       const canvas = canvasRef.current
       const wrap = wrapRef.current
       if (!canvas || !wrap || video.videoWidth === 0) return
-      if (canvas.width === 0 || canvas.height === 0) applyCanvasSize(canvas, video, 0)
+      if (canvas.width === 0 || canvas.height === 0) applyCanvasSize(video, 0)
       updateCanvasDisplaySize(canvas, wrap, zoomRef.current)
+      paintVideoRef.current()
       redrawRef.current()
       if (video.readyState >= 2) {
         video.removeEventListener('loadeddata', syncCanvasToVideo)
@@ -321,16 +380,27 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       }
     }
 
+    let cancelled = false // è stato scelto un altro video mentre questo si caricava
     const onLoadedMetadata = async () => {
       const canvas = canvasRef.current
       const wrap = wrapRef.current
       if (!canvas || !wrap) return
       await ensureFiniteDuration(video)
-      applyCanvasSize(canvas, video, 0)
+      if (cancelled) return
+      applyCanvasSize(video, 0)
       updateCanvasDisplaySize(canvas, wrap, 1)
-      setStatusMsg('Rilevamento fps...')
-      const fps = await detectFps(video)
-      applyCanvasSize(canvas, video, 0)
+      const fileFps = await readMp4Fps(file)
+      if (cancelled) return
+      let fps: number
+      if (fileFps !== null) {
+        await primeFirstFrame(video)
+        fps = Math.max(1, Math.round(fileFps))
+      } else {
+        setStatusMsg('Rilevamento fps...')
+        fps = await detectFps(video)
+      }
+      if (cancelled) return
+      applyCanvasSize(video, 0)
       updateCanvasDisplaySize(canvas, wrap, 1)
       dispatch({
         type: 'SET_VIDEO',
@@ -338,6 +408,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
         meta: { fps, duration: video.duration, width: video.videoWidth, height: video.videoHeight },
       })
       setStatusMsg(null)
+      paintVideoRef.current()
       redrawRef.current()
     }
 
@@ -353,6 +424,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     video.src = url
     video.load()
     return () => {
+      cancelled = true
       video.removeEventListener('loadedmetadata', onLoadedMetadata)
       video.removeEventListener('loadeddata', syncCanvasToVideo)
       video.removeEventListener('canplay', syncCanvasToVideo)
@@ -365,6 +437,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   useEffect(() => {
     const objectId = state.activeObjectId
     if (state.mode !== 'select-roi' || !objectId) return
+    pendingSeedsRef.current.delete(objectId)
     const ts = trackStatesRef.current.get(objectId)
     if (ts) {
       disposeTrackState(ts)
@@ -400,6 +473,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
         trackStatesRef.current.delete(id)
       }
     }
+    for (const id of pendingSeedsRef.current.keys()) if (!ids.has(id)) pendingSeedsRef.current.delete(id)
     setSelectedPoint((sel) => (sel && !ids.has(sel.objectId) ? null : sel))
   }, [state.objects])
 
@@ -409,8 +483,9 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const canvas = canvasRef.current
     const wrap = wrapRef.current
     if (!video || !canvas || !wrap || !stateRef.current.videoMeta) return
-    applyCanvasSize(canvas, video, rotation)
+    applyCanvasSize(video, rotation)
     updateCanvasDisplaySize(canvas, wrap, zoom)
+    paintVideo()
     redraw()
     trackStatesRef.current.forEach((ts) => disposeTrackState(ts))
     trackStatesRef.current.clear()
@@ -431,8 +506,23 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     return () => window.removeEventListener('resize', onResize)
   }, [zoom, state.videoMeta])
 
+  // Il fotogramma visibile va ridipinto solo se cambia il video (eventi sopra) o la sua elaborazione
   useEffect(() => {
-    redraw()
+    paintVideo()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    state.brightness,
+    state.contrast,
+    state.saturation,
+    state.trackChannel,
+    state.equalize,
+    state.denoise,
+    state.trackerPreview,
+    cvReady,
+  ])
+
+  useEffect(() => {
+    scheduleRedraw()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     state.objects,
@@ -448,18 +538,19 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     state.trailLength,
     state.showFrameNumbers,
     state.markerScale,
-    state.brightness,
-    state.contrast,
-    state.saturation,
     state.dimBackground,
-    state.trackChannel,
-    state.equalize,
-    state.denoise,
-    state.trackerPreview,
-    cvReady,
     showPath,
     range,
+    zoom,
   ])
+
+  useEffect(
+    () => () => {
+      if (overlayRafRef.current !== null) cancelAnimationFrame(overlayRafRef.current)
+      overlayRafRef.current = null
+    },
+    [],
+  )
 
   // Se cambia l'elaborazione dell'immagine, i template salvati non sono più confrontabili con i
   // nuovi frame: ri-inizializza il tracking di ogni oggetto dalla sua posizione attuale.
@@ -468,7 +559,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const video = videoRef.current
     const canvas = canvasRef.current
     if (!cv || !video || !canvas || trackStatesRef.current.size === 0) return
-    const gray = captureGray(cv, video, canvas)
+    const gray = captureGray(cv, video)
     for (const obj of stateRef.current.objects) {
       const old = trackStatesRef.current.get(obj.id)
       if (!old || !obj.roiBox) continue
@@ -477,30 +568,59 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     }
     if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
     prevGrayRef.current = gray
-    redraw()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.brightness, state.contrast, state.saturation, state.trackChannel, state.equalize, state.denoise])
 
-  function redraw() {
+  function applyCanvasSize(video: HTMLVideoElement, r: Rotation) {
+    const size = workingSize(video, r)
+    for (const c of [frameCanvasRef.current, canvasRef.current]) {
+      if (!c) continue
+      c.width = size.width
+      c.height = size.height
+    }
+  }
+
+  function currentFilter(): string {
+    const st = stateRef.current
+    return frameFilter(st.brightness, st.contrast, st.saturation)
+  }
+
+  /** Dipinge il fotogramma corrente del video sul canvas visibile. */
+  function paintVideo() {
     const video = videoRef.current
+    const canvas = frameCanvasRef.current
+    const ctx = canvas?.getContext('2d')
+    if (!video || !canvas || !ctx || video.readyState < 2 || canvas.width === 0) return
+    // anteprima di ciò che "vede" il tracker (canale scelto, equalizzazione, filtro rumore)
+    const cv = cvRef.current
+    if (stateRef.current.trackerPreview && cv) {
+      const gray = captureGray(cv, video)
+      cv.imshow(canvas, gray)
+      gray.delete()
+      return
+    }
+    paintFrame(ctx, video, rotation, currentFilter())
+  }
+  paintVideoRef.current = paintVideo
+
+  /** Ridisegna al prossimo frame dello schermo: più tocchi ravvicinati costano un solo disegno. */
+  function scheduleRedraw() {
+    if (overlayRafRef.current !== null) return
+    overlayRafRef.current = requestAnimationFrame(() => {
+      overlayRafRef.current = null
+      redrawRef.current()
+    })
+  }
+
+  /** Disegna asta, assi, riquadri e punti (non il video, vedi paintVideo). */
+  function redraw() {
     const canvas = canvasRef.current
-    if (!video || !canvas || video.readyState < 2) return
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    if (!ctx) return
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return
 
     const st = stateRef.current
     const { calibration, axes, objects, activeObjectId, lowConfidenceObjectId, videoMeta, currentTime, haloMode, trailLength, showFrameNumbers, markerScale } = st
-    paintFrame(ctx, video, canvas, rotation, frameFilter(st.brightness, st.contrast, st.saturation))
-
-    // anteprima di ciò che "vede" il tracker (canale scelto, equalizzazione, filtro rumore)
-    const cv = cvRef.current
-    if (st.trackerPreview && cv) {
-      const src = cv.imread(canvas)
-      const img = toTrackingImage(cv, src, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
-      cv.imshow(canvas, img)
-      src.delete()
-      img.delete()
-    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
 
     // oscura lo sfondo lasciando in luce i riquadri degli oggetti
     const boxes = objects.map((o) => (o.id === activeObjectId ? (draftRect ?? o.roiBox) : o.roiBox)).filter((b): b is Rect => b !== null)
@@ -719,34 +839,87 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     drawText(d, 'y', { x: origin.x + px * 40 * k, y: origin.y + py * 40 * k }, '#38bdf8', 14, true)
   }
 
-  /** Copia RGB ridotta del fotogramma corrente (con le regolazioni d'immagine applicate). Se
-   * `repaint` è false usa ciò che c'è già sul canvas (appena dipinto da captureGray). */
-  function captureSmallRgb(cv: CV, video: HTMLVideoElement, canvas: HTMLCanvasElement, scale: number, repaint = true): CV {
-    if (repaint) {
-      const st = stateRef.current
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-      paintFrame(ctx, video, canvas, rotation, frameFilter(st.brightness, st.contrast, st.saturation))
+  /** Legge i pixel del fotogramma corrente (con le regolazioni d'immagine applicate). */
+  function captureImage(video: HTMLVideoElement): ImageData {
+    const work = (workCanvasRef.current ??= document.createElement('canvas'))
+    const { width, height } = workingSize(video, rotation)
+    if (work.width !== width || work.height !== height) {
+      work.width = width
+      work.height = height
     }
-    const rgba = cv.imread(canvas)
-    const small = toSmallRgb(cv, rgba, scale)
-    rgba.delete()
-    return small
+    const ctx = work.getContext('2d', { willReadFrequently: true })!
+    paintFrame(ctx, video, rotation, currentFilter())
+    return ctx.getImageData(0, 0, width, height)
   }
 
-  function captureGray(cv: CV, video: HTMLVideoElement, canvas: HTMLCanvasElement): unknown {
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+  function trackingImage(cv: CV, image: ImageData): CV {
     const st = stateRef.current
-    paintFrame(ctx, video, canvas, rotation, frameFilter(st.brightness, st.contrast, st.saturation))
-    const src = cv.imread(canvas)
+    const src = cv.matFromImageData(image)
     const gray = toTrackingImage(cv, src, { channel: st.trackChannel, equalize: st.equalize, denoise: st.denoise })
     src.delete()
     return gray
   }
 
+  /** Copia RGB ridotta di un fotogramma, per la sottrazione dello sfondo. */
+  function smallRgb(cv: CV, image: ImageData, scale: number): CV {
+    const rgba = cv.matFromImageData(image)
+    const small = toSmallRgb(cv, rgba, scale)
+    rgba.delete()
+    return small
+  }
+
+  function captureGray(cv: CV, video: HTMLVideoElement): CV {
+    return trackingImage(cv, captureImage(video))
+  }
+
+  /** (Ri)inizializza il tracker di un oggetto dal riquadro disegnato su un dato fotogramma. */
+  function seedTracker(cv: CV, objectId: string, image: ImageData, box: Rect) {
+    const gray = trackingImage(cv, image)
+    try {
+      const next = initTracking(cv, gray, box)
+      const old = trackStatesRef.current.get(objectId)
+      if (old) disposeTrackState(old)
+      trackStatesRef.current.set(objectId, next)
+    } catch (err) {
+      gray.delete()
+      throw err
+    }
+    if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
+    prevGrayRef.current = gray
+  }
+
+  /** Come seedTracker, ma se OpenCV si sta ancora caricando rimanda a quando sarà pronto. */
+  function seedOrQueue(objectId: string, video: HTMLVideoElement, box: Rect) {
+    const image = captureImage(video)
+    const cv = cvRef.current
+    if (cv) seedTracker(cv, objectId, image, box)
+    else pendingSeedsRef.current.set(objectId, { image, box })
+  }
+
+  /** Ricorda dov'è il video a schermo prima che un tocco cambi i comandi attorno. */
+  function rememberPosition() {
+    touchedTopRef.current = wrapRef.current?.getBoundingClientRect().top ?? null
+    // vale solo per l'aggiornamento causato da questo tocco, non per uno scroll fatto dopo
+    setTimeout(() => (touchedTopRef.current = null), 0)
+  }
+
+  /** Gesto interrotto dal sistema (es. notifica, secondo dito): si abbandona senza registrare nulla. */
+  function handlePointerCancel() {
+    draggingAxesRef.current = null
+    draggingCalibRef.current = null
+    draggingPointRef.current = null
+    pointerDownPosRef.current = null
+    pendingHitRef.current = null
+    dragStartRef.current = null
+    setDraftRect(null)
+  }
+
   function handlePointerDown(e: PointerEvent<HTMLCanvasElement>) {
+    if (!e.isPrimary) return
+    rememberPosition()
     setErrorMsg(null)
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas || !stateRef.current.videoMeta) return
     const point = getNativePoint(e, canvas)
     const { calibration, axes, placingAxes, mode, objects } = stateRef.current
     const touchLike = e.pointerType === 'touch' || e.pointerType === 'pen'
@@ -817,6 +990,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   }
 
   function handlePointerMove(e: PointerEvent<HTMLCanvasElement>) {
+    if (!e.isPrimary) return
     const canvas = canvasRef.current
     if (!canvas) return
     const point = getNativePoint(e, canvas)
@@ -860,6 +1034,8 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   }
 
   function handlePointerUp(e: PointerEvent<HTMLCanvasElement>) {
+    if (!e.isPrimary) return
+    rememberPosition()
     if (draggingAxesRef.current) {
       draggingAxesRef.current = null
       return
@@ -905,7 +1081,10 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     dragStartRef.current = null
     setDraftRect(null)
 
-    if (rect.width < MIN_ROI_SIZE || rect.height < MIN_ROI_SIZE) return
+    if (rect.width < MIN_ROI_SIZE || rect.height < MIN_ROI_SIZE) {
+      setErrorMsg('Riquadro troppo piccolo: tieni premuto e trascina in diagonale attorno all’oggetto.')
+      return
+    }
     try {
       finalizeRoi(rect)
     } catch (err) {
@@ -915,18 +1094,11 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   }
 
   function finalizeRoi(rect: Rect) {
-    const cv = cvRef.current
     const video = videoRef.current
-    const canvas = canvasRef.current
     const objectId = stateRef.current.activeObjectId
-    if (!cv || !video || !canvas || !objectId) return
+    if (!video || !objectId) return
 
-    const gray = captureGray(cv, video, canvas)
-    const oldTs = trackStatesRef.current.get(objectId)
-    if (oldTs) disposeTrackState(oldTs)
-    trackStatesRef.current.set(objectId, initTracking(cv, gray, rect))
-    if (prevGrayRef.current) (prevGrayRef.current as { delete: () => void }).delete()
-    prevGrayRef.current = gray
+    seedOrQueue(objectId, video, rect)
 
     const { fps } = stateRef.current.videoMeta!
     dispatch({ type: 'SET_ROI_BOX', objectId, box: rect })
@@ -949,8 +1121,6 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
    * automatico (senza avanzare) e per le correzioni richieste per bassa confidenza. */
   function placePointAtCurrentFrame(objectId: string, point: Point, advance: boolean) {
     const video = videoRef.current
-    const cv = cvRef.current
-    const canvas = canvasRef.current
     if (!video) return
     const { fps } = stateRef.current.videoMeta!
     dispatch({
@@ -960,14 +1130,10 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     })
     const obj = stateRef.current.objects.find((o) => o.id === objectId)
     const prevBox = obj?.roiBox
-    if (prevBox && cv && canvas) {
+    if (prevBox) {
       const box = { x: point.x - prevBox.width / 2, y: point.y - prevBox.height / 2, width: prevBox.width, height: prevBox.height }
       dispatch({ type: 'SET_ROI_BOX', objectId, box })
-      const gray = captureGray(cv, video, canvas)
-      const oldTs = trackStatesRef.current.get(objectId)
-      if (oldTs) disposeTrackState(oldTs)
-      trackStatesRef.current.set(objectId, initTracking(cv, gray, box))
-      ;(gray as { delete: () => void }).delete()
+      seedOrQueue(objectId, video, box)
     }
     if (advance) void stepForward()
   }
@@ -1158,11 +1324,12 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     const bg = backgroundRef.current
     if (bg && prevSmallRef.current?.frame !== prevFrame) {
       prevSmallRef.current?.mat.delete()
-      prevSmallRef.current = { frame: prevFrame, mat: captureSmallRgb(cv, video, canvas, bg.scale) }
+      prevSmallRef.current = { frame: prevFrame, mat: smallRgb(cv, captureImage(video), bg.scale) }
     }
     await stepOneFrame(video, meta.fps, 1)
-    const currGray = captureGray(cv, video, canvas)
-    const currSmall = bg ? captureSmallRgb(cv, video, canvas, bg.scale, false) : null
+    const image = captureImage(video)
+    const currGray = trackingImage(cv, image)
+    const currSmall = bg ? smallRgb(cv, image, bg.scale) : null
     const fgIn = bg && currSmall && prevSmallRef.current ? { background: bg.mat, prev: prevSmallRef.current.mat, curr: currSmall, scale: bg.scale } : null
     const results: { objectId: string; confidence: number }[] = []
 
@@ -1190,7 +1357,6 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       prevSmallRef.current?.mat.delete()
       prevSmallRef.current = { frame: frameIndexFromTime(video.currentTime, meta.fps), mat: currSmall }
     }
-    redraw()
     return results
   }
 
@@ -1230,7 +1396,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     try {
       for (let i = 0; i < count; i++) {
         await seekAndWait(video, start + ((end - start) * i) / (count - 1))
-        frames.push(captureSmallRgb(cv, video, canvas, scale))
+        frames.push(smallRgb(cv, captureImage(video), scale))
       }
       const mat = medianBackground(cv, frames)
       backgroundRef.current?.mat.delete()
@@ -1239,7 +1405,6 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       frames.forEach((f) => f.delete())
       await seekAndWait(video, back)
       setStatusMsg(null)
-      redraw()
     }
   }
 
@@ -1247,6 +1412,10 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
     if (stateRef.current.autoRunning) return
     stopRequestedRef.current = false
     dispatch({ type: 'SET_AUTO_RUNNING', running: true })
+    if (!(await ensureCv())) {
+      dispatch({ type: 'SET_AUTO_RUNNING', running: false })
+      return
+    }
     try {
       await ensureBackground()
     } catch (err) {
@@ -1297,7 +1466,7 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
   const pct = (t: number) => (duration > 0 ? (t / duration) * 100 : 0)
   const activeObject = state.objects.find((o) => o.id === state.activeObjectId)
   // Avvia/Ferma sul video: in automatico, appena c'è un riquadro da seguire
-  const showAutoButton = state.trackMode === 'auto' && state.mode === 'tracking' && !statusMsg && cvReady
+  const showAutoButton = state.trackMode === 'auto' && state.mode === 'tracking' && !statusMsg
   const lowConfidenceObject = state.objects.find((o) => o.id === state.lowConfidenceObjectId)
 
   const helperText = errorMsg
@@ -1331,13 +1500,17 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
       <div className="video-stage__viewport">
       <div className="video-stage__canvas-wrap" ref={wrapRef}>
         <video ref={videoRef} className="video-stage__video" playsInline muted preload="auto" />
-        <canvas
-          ref={canvasRef}
-          className="video-stage__canvas"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-        />
+        <div className="video-stage__layers">
+          <canvas ref={frameCanvasRef} />
+          <canvas
+            ref={canvasRef}
+            className="video-stage__canvas"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
+          />
+        </div>
         {lengthEditor && (
           <form
             className="calib-editor"
@@ -1362,10 +1535,13 @@ export const VideoStage = forwardRef<VideoStageHandle, Props>(function VideoStag
             <span>m</span>
           </form>
         )}
-        {(statusMsg || (!cvReady && file)) && (
-          <div className="video-stage__overlay-msg">{statusMsg ?? 'Caricamento motore di tracking (OpenCV)...'}</div>
-        )}
+        {statusMsg && <div className="video-stage__overlay-msg">{statusMsg}</div>}
       </div>
+      {file && !statusMsg && !cvReady && (
+        <div className="video-stage__badge">
+          {cvFailed ? 'Tracking automatico non caricato: controlla la connessione e premi Avvia per riprovare' : 'Preparo il tracking automatico…'}
+        </div>
+      )}
       {showAutoButton && (
         <button
           className={state.autoRunning ? 'btn video-stage__auto-btn video-stage__auto-btn--running' : 'btn btn--primary video-stage__auto-btn'}

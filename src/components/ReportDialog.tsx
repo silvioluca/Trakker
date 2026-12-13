@@ -20,9 +20,15 @@ function fmtNum(v: number, digits = 4): string {
 
 /** Fotogramma attualmente mostrato nel player, con asta, assi e traccia disegnati sopra. */
 function captureVideoFrame(): { png: Uint8Array; width: number; height: number } | null {
-  const canvas = document.querySelector<HTMLCanvasElement>('canvas.video-stage__canvas')
-  if (!canvas || canvas.width === 0 || canvas.height === 0) return null
+  // fotogramma e disegni sono su due canvas sovrapposti della stessa dimensione
+  const layers = [...document.querySelectorAll<HTMLCanvasElement>('.video-stage__layers canvas')]
+  if (layers.length === 0 || layers[0].width === 0 || layers[0].height === 0) return null
   try {
+    const canvas = document.createElement('canvas')
+    canvas.width = layers[0].width
+    canvas.height = layers[0].height
+    const ctx = canvas.getContext('2d')!
+    for (const layer of layers) ctx.drawImage(layer, 0, 0)
     const binary = atob(canvas.toDataURL('image/png').split(',')[1])
     const png = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) png[i] = binary.charCodeAt(i)

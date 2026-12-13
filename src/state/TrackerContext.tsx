@@ -18,9 +18,15 @@ import type { TrackChannel } from '../lib/preprocess'
 
 const OBJECT_COLORS = ['#3b82f6', '#22c55e', '#f97316', '#a855f7', '#eab308', '#06b6d4', '#ec4899', '#14b8a6']
 
+/** crypto.randomUUID manca nei browser meno recenti e sulle pagine http (es. il server di sviluppo
+ * aperto dal telefono): lì creare il primo oggetto, a fine calibrazione, mandava in crash l'app. */
+function newId(): string {
+  return crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+}
+
 function createObject(index: number): TrackedObject {
   return {
-    id: crypto.randomUUID(),
+    id: newId(),
     label: `Oggetto ${index + 1}`,
     color: OBJECT_COLORS[index % OBJECT_COLORS.length],
     mass: 1,
